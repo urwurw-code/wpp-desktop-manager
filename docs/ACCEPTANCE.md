@@ -1,6 +1,6 @@
 # Проверка критериев приёмки
 
-Статусы отражают фактическую проверку в среде разработки (Windows 11, Python 3.11, PySide6 6.12.1, offscreen-тесты, без доступа к живому VPS и внешней сети). Версия 0.3.0.
+Статусы отражают фактическую проверку в среде разработки (Windows 11, Python 3.11, PySide6 6.12.1, offscreen-тесты, без доступа к живому VPS и внешней сети). Версия 0.3.1.
 
 | Критерий | Статус | Чем подтверждено / что осталось |
 |---|---|---|
@@ -26,7 +26,7 @@
 | Редактирование подключённого VPS | Да | `Core.update_server_record`, `EditServerDialog`, кнопка в таблице и команда контекстного меню. Проверены имя, адрес, порт, логин, пароль/ключ/passphrase, теги, окружение, режим, запрет дубля и очистка карты при смене адреса (`test_update_server_record_edits_vps_and_invalidates_on_host_change`). |
 | Блокировка изменений в режиме «Только мониторинг» | Да | `test_panel_mutations_are_blocked_in_readonly_mode` (Core не вызывает SSH) и `test_panel_readonly_disables_mutations` (кнопки создания отключены). Просмотр и получение ссылок остаются доступны. |
 | Безопасность помощника внутреннего API WPP | Да | HMAC-сессия и CSRF проверены `test_panel_remote_helper_signs_session_and_calls_loopback`; state/links очищают секреты (секреты пользователей, токены подписок/нод, hwid, advanced-ключи) до возврата; Node API token и ссылки не попадают в журнал (`test_panel_crud_...`). |
-| Все файлы приложения лежат рядом с exe (портативная сборка) | Да | PyInstaller onedir с `contents_directory="."`: `release\WPP Desktop Manager\WPP Desktop Manager.exe` и все библиотеки, плагины, ресурсы и README находятся в одной папке. Exe ничего не распаковывает во временный каталог. Профиль (БД, бэкапы, `known_hosts`) хранится рядом с exe; миграция из `%APPDATA%` и отказ от перезаписи существующего профиля покрыты `test_frozen_windows_build_keeps_profile_next_to_exe`. |
+| Приложение поставляется одним exe (портативная сборка) | Да | PyInstaller onefile: `release\WPP Desktop Manager.exe` — один самодостаточный файл, рядом не нужны библиотеки и папки. Runtime-файлы распаковываются во временный каталог на время запуска и удаляются при выходе. Профиль (БД, бэкапы, `known_hosts`) хранится рядом с exe; миграция из `%APPDATA%` и отказ от перезаписи существующего профиля покрыты `test_frozen_windows_build_keeps_profile_next_to_exe`. |
 | Восстановление токена ноды после смены домена | Нет | Остаётся в веб-панели WPP; приложение умеет добавлять/удалять ноды, менять страну и настраивать мост. |
-| Сборка Windows `.exe` | Собрано; smoke пройден | `release\WPP Desktop Manager\WPP Desktop Manager.exe --smoke` выводит `WPP Desktop Manager smoke: OK` и завершается. Исходный запуск `python run_wpp.py --smoke` также проходит. Релиз публикуется zip-архивом со всей папкой, а не отдельным exe. |
+| Сборка Windows `.exe` | Собрано; smoke пройден | `release\WPP Desktop Manager.exe --smoke` выводит `WPP Desktop Manager smoke: OK` и завершается. Исходный запуск `python run_wpp.py --smoke` также проходит. Релиз публикуется одним exe-файлом. |
 | Проверка реального VPS с паролем в собранном exe | Исправлено; нужен ручной полевой прогон | Регрессия `test_askpass_helper_in_frozen_mode_never_launches_app`: frozen-помощник использует PowerShell/`/bin/sh` и не запускает exe приложения. Проверка на живом SSH-сервере всё ещё требует вашего окружения. |
