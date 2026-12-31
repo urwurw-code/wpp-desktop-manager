@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import copy
 import gzip
+import hashlib
+import hmac
+import http.server
 import json
+import subprocess
+import sys
+import threading
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -24,6 +31,7 @@ from wpp_desktop.config import (
 )
 from wpp_desktop.core import Core, OperationError, SafeGuardError, TmpSpaceError
 from wpp_desktop.discovery import diff_snapshots, os_supported, parse_inventory
+from wpp_desktop.panel_api import build_remote_script, parse_remote_output
 from wpp_desktop.security import (
     SecretStore,
     generate_password,
@@ -217,14 +225,21 @@ def test_legacy_demo_rows_are_purged_on_startup(tmp_path):
 def test_demo_crud_methods_are_gone_from_core(ctx):
     for name in (
         "configure_protocol", "toggle_protocol", "protocol_row", "create_user", "update_user",
-        "delete_user", "create_subscription", "update_subscription", "delete_subscription",
-        "subscription_url", "toggle_subscription", "restore_node", "unlink_node", "add_node",
+        "delete_user", "delete_subscription",
+        "subscription_url", "toggle_subscription", "restore_node", "unlink_node",
         "create_cascade", "check_cascade_route", "delete_cascade", "set_server_domain",
         "toggle_subscription",
     ):
         assert not hasattr(ctx.core, name), name
     import importlib.util
     assert importlib.util.find_spec("wpp_desktop.seed") is None
+    # Реальные операции панели WPP существуют и используют её API по SSH.
+    for name in (
+        "panel_state", "panel_links", "save_connection", "toggle_connection", "delete_connection",
+        "create_subscription", "update_subscription", "subscription_action",
+        "create_direct_account", "delete_direct_account", "add_node", "delete_node",
+    ):
+        assert callable(getattr(ctx.core, name)), name
 
 
 # ---------------------------------------------------------------------------
@@ -779,6 +794,304 @@ def test_config_import_never_restores_demo_and_replace_clears_old_secrets(ctx, t
     core.db.import_config(replacement, mode="replace")
     assert not core.secrets.has("ssh_password", real_id)
     assert core.server(real_id)["host"] == "198.51.100.201"
+
+
+def test_update_server_record_edits_vps_and_invalidates_on_host_change(ctx, tmp_path):
+    core = ctx.core
+    sid = connect_fixture_server(core, name="Старое имя")
+    before_users = len(core.db.users(sid))
+    result = core.update_server_record(
+        sid, name="Новое имя", host="203.0.113.42", ssh_port=2222, ssh_user="root",
+        auth_type="password", password="new-ssh-password", tags="основной, production, основной",
+        environment="staging", management_mode="readonly",
+    )
+    assert result["name"] == "Новое имя" and result["ssh_port"] == 2222
+    assert result["tags"] == "основной,production" and result["environment"] == "staging"
+    assert result["management_mode"] == "readonly"
+    assert core.secrets.get("ssh_password", sid) == "new-ssh-password"
+    assert len(core.db.users(sid)) == before_users
+    key = tmp_path / "id_ed25519"
+    key.write_text("dummy-key-file", encoding="ascii")
+    result = core.update_server_record(
+        sid, name="Новое имя", host="203.0.113.42", ssh_port=2222, ssh_user="root",
+        auth_type="key", password="", key_path=str(key), passphrase="key-phrase",
+        tags="основной,production", environment="staging", management_mode="readonly",
+    )
+    assert result["auth_type"] == "key" and result["key_path"] == str(key)
+    assert not core.secrets.has("ssh_password", sid)
+    assert core.secrets.get("ssh_key_passphrase", sid) == "key-phrase"
+    assert len(core.db.users(sid)) == before_users
+    other = connect_fixture_server(core, name="Другой", host="203.0.113.43")
+    with pytest.raises(OperationError) as info:
+        core.update_server_record(
+            other, name="Другой", host="203.0.113.42", ssh_port=2222, ssh_user="root",
+            auth_type="password", password="p", tags="", environment="production", management_mode="manage",
+        )
+    assert info.value.code == "duplicate"
+    result = core.update_server_record(
+        sid, name="Новый адрес", host="203.0.113.44", ssh_port=22, ssh_user="root",
+        auth_type="password", password="p", tags="", environment="production", management_mode="manage",
+    )
+    assert result["host"] == "203.0.113.44" and result["wpp_installed"] == 0
+    assert result["status"] == "unknown" and result["panel_url"] == "" and result["snapshot"] == {}
+    assert core.db.users(sid) == [] and core.db.protocols(sid) == []
+
+
+def test_panel_crud_sends_real_wpp_forms_and_resyncs(ctx, monkeypatch):
+    core = ctx.core
+    sid = connect_fixture_server(core)
+    calls: list[tuple[str, dict]] = []
+
+    def fake_remote(server_id, request, progress=None, timeout=240):
+        calls.append((server_id, copy.deepcopy(request)))
+        return {"ok": True}
+
+    monkeypatch.setattr(core, "_panel_remote", fake_remote)
+    monkeypatch.setattr(core, "scan_server", lambda server_id, progress=None: sample_scan())
+
+    result = core.save_connection(
+        sid, name="Новый VLESS", protocol="vless", route="cdn", provider="selectel",
+        public_host="cdn.example.com", fingerprint="chrome",
+    )
+    assert result["resynced"] is True
+    endpoint = calls[-1][1]
+    assert endpoint["action"] == "post" and endpoint["endpoint"] == "/connection-action"
+    form = endpoint["form"]
+    assert form["operation"] == "save" and form["id"] == "" and form["name"] == "Новый VLESS"
+    assert form["protocol"] == "vless" and form["route"] == "cdn" and form["provider"] == "selectel"
+    assert form["public_host"] == "cdn.example.com" and "advanced" not in form
+
+    core.save_connection(
+        sid, connection_id="hysteria-primary", name="Hysteria2", protocol="hysteria", port=8443,
+    )
+    form = calls[-1][1]["form"]
+    assert form["id"] == "hysteria-primary" and form["port"] == "8443" and "advanced" not in form
+    core.save_connection(sid, name="Новая Hysteria2", protocol="hysteria")
+    assert calls[-1][1]["form"]["port"] == "8443"
+    core.toggle_connection(sid, "vless-direct")
+    assert calls[-1][1]["form"] == {"operation": "toggle", "id": "vless-direct"}
+    core.delete_connection(sid, "vless-direct")
+    assert calls[-1][1]["form"] == {"operation": "delete", "id": "vless-direct"}
+
+    core.create_subscription(
+        sid, name="Семья", max_devices=3, connection_ids=["vless-direct", "hysteria-primary"],
+        failover_enabled=False,
+    )
+    form = calls[-1][1]["form"]
+    assert calls[-1][1]["endpoint"] == "/subscription-action"
+    assert form["operation"] == "create" and form["name"] == "Семья" and form["max_devices"] == "3"
+    assert form["failover_enabled"] == "0"
+    assert form["connection_vless-direct"] == "1" and form["connection_hysteria-primary"] == "1"
+
+    core.update_subscription(
+        sid, subscription_id="sub-main", name="Семья 2", max_devices=2,
+        connection_ids=["hysteria-primary"], failover_enabled=True,
+    )
+    form = calls[-1][1]["form"]
+    assert form["operation"] == "update" and form["id"] == "sub-main"
+    assert form["connections_present"] == "1" and form["failover_present"] == "1"
+    assert form["failover_enabled"] == "1" and form["connection_hysteria-primary"] == "1"
+    core.subscription_action(sid, "sub-main", "rotate")
+    assert calls[-1][1]["endpoint"] == "/subscription-action"
+    assert calls[-1][1]["form"] == {"operation": "rotate", "id": "sub-main"}
+    with pytest.raises(OperationError):
+        core.subscription_action(sid, "sub-main", "revoke")
+    with pytest.raises(OperationError):
+        core.create_subscription(sid, name="Пустая", connection_ids=[])
+
+    core.create_direct_account(
+        sid, name="Телефон", protocol="hysteria", connection_id="hysteria-primary",
+        devices=2, traffic_limit_gb=5.5,
+    )
+    data = calls[-1][1]
+    assert data["endpoint"] == "/create-account"
+    form = data["form"]
+    assert form["kind"] == "hysteria" and form["name"] == "Телефон"
+    assert form["connection_id"] == "hysteria-primary"
+    assert form["direct_devices"] == "2" and form["traffic_limit_gb"] == "5.5"
+    core.set_direct_account_enabled(sid, "u-1", False)
+    assert calls[-1][1]["endpoint"] == "/client-action"
+    assert calls[-1][1]["form"] == {
+        "kind": "direct", "id": "u-1", "operation": "state", "enabled": "0",
+    }
+    core.rename_direct_account(sid, "u-1", "Новое имя")
+    assert calls[-1][1]["form"]["operation"] == "rename" and calls[-1][1]["form"]["name"] == "Новое имя"
+    core.delete_direct_account(sid, "u-1")
+    assert calls[-1][1]["endpoint"] == "/delete-user" and calls[-1][1]["form"] == {"id": "u-1"}
+    with pytest.raises(OperationError):
+        core.create_direct_account(sid, name="Без подключения", protocol="vless")
+    node_id = "0123456789abcdef"
+    core.save_cascade(sid, connection_id="vless-direct", connection_name="VLESS", mode="two", node_ids=[node_id])
+    data = calls[-1][1]
+    assert data["endpoint"] == "/cascade-action"
+    assert data["form"]["operation"] == "save" and data["form"]["id"] == "vless-direct"
+    assert json.loads(data["form"]["cascade"]) == {"mode": "two", "nodes": [node_id]}
+    with pytest.raises(OperationError):
+        core.save_cascade(sid, connection_id="vless-direct", connection_name="VLESS", mode="two")
+    with pytest.raises(OperationError):
+        core.save_cascade(sid, connection_id="vless-direct", connection_name="VLESS", mode="three", node_ids=[node_id, node_id])
+
+    token = "wppnode1_SUPER_SECRET_NODE_TOKEN"
+    core.add_node(sid, token)
+    data = calls[-1][1]
+    assert data["endpoint"] == "/node-action"
+    assert data["form"] == {"operation": "add", "connection_token": token}
+    logs_text = json.dumps(core.db.logs(200), ensure_ascii=False)
+    assert token not in logs_text
+    core.delete_node(sid, "node-1")
+    assert calls[-1][1]["form"] == {"operation": "delete", "id": "node-1"}
+    core.set_node_location(sid, "de", "Германия", "Германия")
+    assert calls[-1][1]["form"]["operation"] == "location" and calls[-1][1]["form"]["country_code"] == "de"
+
+
+def test_panel_mutations_are_blocked_in_readonly_mode(ctx, monkeypatch):
+    core = ctx.core
+    sid = connect_fixture_server(core, management_mode="monitor")
+    calls = []
+    monkeypatch.setattr(core, "_panel_remote", lambda *args, **kwargs: calls.append((args, kwargs)) or {"ok": True})
+    with pytest.raises(SafeGuardError):
+        core.save_connection(sid, name="Нельзя", protocol="web")
+    with pytest.raises(SafeGuardError):
+        core.create_subscription(sid, name="Нельзя", connection_ids=["vless-direct"])
+    assert calls == []
+
+
+def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
+    key = b"K" * 32
+    key_path = tmp_path / "session.key"
+    key_path.write_bytes(key)
+    service = tmp_path / "tproxy-panel.service"
+    service.write_text(
+        "Environment=WEBPROXY_PANEL_PATH=/panel-test\nEnvironment=WEBPROXY_DOMAIN=panel.example.com\n",
+        encoding="utf-8",
+    )
+    captured = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _json(self, code, payload):
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            form = {k: v[-1] for k, v in urllib.parse.parse_qs(raw).items()}
+            captured.append({
+                "path": self.path, "cookie": self.headers.get("Cookie", ""),
+                "async": self.headers.get("X-WPP-Async", ""), "form": form,
+            })
+            operation = form.get("operation", "")
+            if operation == "bad":
+                self._json(400, {"ok": False, "message": "Отказ панели"})
+                return
+            if operation == "login":
+                self.send_response(303)
+                self.send_header("Location", "/panel-test/login")
+                self.end_headers()
+                return
+            if self.path.endswith("/node-action"):
+                self.send_response(303)
+                self.send_header("Location", "/panel-test/nodes")
+                self.end_headers()
+                return
+            self._json(200, {"ok": True, "echo": "done"})
+
+        def do_GET(self):
+            if self.path == "/wpp-api/v1/profiles" and self.headers.get("Authorization") == "Bearer api-secret":
+                self._json(200, {"ok": True, "profiles": [{
+                    "id": "u-1", "name": "Александр", "protocol": "vless",
+                    "enabled": True, "link": "vless://secret-profile-link",
+                }]})
+                return
+            self._json(404, {"ok": False})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def run(request):
+        request = {**request, "key_file": str(key_path), "service_file": str(service), "base_url": base}
+        result = subprocess.run(
+            [sys.executable, "-"], input=build_remote_script(request),
+            text=True, encoding="utf-8", capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        return parse_remote_output(result.stdout)
+
+    try:
+        response = run({"action": "post", "endpoint": "/subscription-action",
+                        "form": {"operation": "toggle", "id": "sub-1"}})
+        assert response["ok"] is True
+        cap = captured[-1]
+        assert cap["path"] == "/panel-test/subscription-action" and cap["async"] == "1"
+        assert cap["cookie"].startswith("sid=")
+        sid = cap["cookie"][4:]
+        token, _, signature = sid.rpartition(".")
+        assert signature == hmac.new(key, token.encode(), hashlib.sha256).hexdigest()
+        assert cap["form"]["csrf"] == hmac.new(key, b"csrf:" + sid.encode(), hashlib.sha256).hexdigest()
+        assert cap["form"]["operation"] == "toggle" and cap["form"]["id"] == "sub-1"
+
+        error = run({"action": "post", "endpoint": "/client-action", "form": {"operation": "bad"}})
+        assert error["ok"] is False and "Отказ панели" in error["message"]
+        redirect = run({"action": "post", "endpoint": "/node-action", "form": {"operation": "add"}})
+        assert redirect["ok"] is True and redirect["status"] == 303 and redirect["location"] == "/panel-test/nodes"
+        login = run({"action": "post", "endpoint": "/node-action", "form": {"operation": "login"}})
+        assert login["ok"] is False and "авторизоваться" in login["message"]
+
+        users = tmp_path / "users.json"
+        users.write_text(json.dumps({
+            "users": [{
+                "id": "u-direct", "name": "Александр", "protocol": "vless", "enabled": True,
+                "secret": "TOP-SECRET", "connection_id": "vless-direct", "device_secrets": ["x"],
+            }],
+            "subscriptions": [{
+                "id": "sub-1", "name": "Семья", "enabled": True, "token": "SUB-TOKEN-SECRET",
+                "max_devices": 2,
+                "connections": [{"id": "vless-direct", "name": "VLESS", "protocol": "vless"}],
+                "devices": [{"id": "d1", "name": "iPhone", "revoked": False, "hwid_hash": "HWID-SECRET"}],
+            }],
+        }, ensure_ascii=False), encoding="utf-8")
+        connections = tmp_path / "connections.json"
+        connections.write_text(json.dumps({"connections": [{
+            "id": "vless-direct", "name": "VLESS", "protocol": "vless", "enabled": True,
+            "config": {"route": "direct", "port": 443},
+            "advanced": {"server": {"privateKey": "ADV-SECRET"}},
+        }]}), encoding="utf-8")
+        nodes = tmp_path / "nodes.json"
+        nodes.write_text(json.dumps([{
+            "id": "n1", "name": "Нода", "url": "https://node.example.com", "token": "NODE-TOKEN", "enabled": True,
+        }]), encoding="utf-8")
+        cascades = tmp_path / "cascades.json"
+        cascades.write_text(json.dumps({"entries": {"c1": {"name": "Cascade", "password": "CASCADE-SECRET"}}}), encoding="utf-8")
+        state = run({
+            "action": "state", "users_file": str(users), "connections_file": str(connections),
+            "nodes_file": str(nodes), "cascades_file": str(cascades),
+        })
+        blob = json.dumps(state, ensure_ascii=False)
+        for secret in ("TOP-SECRET", "SUB-TOKEN-SECRET", "HWID-SECRET", "ADV-SECRET", "NODE-TOKEN", "CASCADE-SECRET"):
+            assert secret not in blob
+        assert state["domain"] == "panel.example.com"
+        assert state["connections"][0]["name"] == "VLESS" and "advanced" not in state["connections"][0]
+        assert state["subscriptions"][0]["devices"][0]["name"] == "iPhone"
+        assert state["nodes"][0]["name"] == "Нода"
+
+        api_key = tmp_path / "api.key"
+        api_key.write_text("api-secret", encoding="ascii")
+        links = run({"action": "links", "users_file": str(users), "api_key_file": str(api_key)})
+        assert links["subscriptions"][0]["url"] == "https://panel.example.com/wpp-sub/SUB-TOKEN-SECRET"
+        assert links["profiles"]["u-1"]["link"] == "vless://secret-profile-link"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def test_wpp_commands_match_readme():

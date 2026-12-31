@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 
 from tests.conftest import settle, wait_until
 from tests.factories import (
@@ -9,10 +10,14 @@ from tests.factories import (
     probe_output,
     sample_scan,
 )
-from wpp_desktop.config import PORT_SPECS, PROTOCOL_CATALOG
+from wpp_desktop.config import PORT_SPECS
+from wpp_desktop.dialogs import EditServerDialog
 from wpp_desktop.discovery import connection_checks
 from wpp_desktop.pages.assistant import AssistantPage
 from wpp_desktop.pages.install import InstallPage
+from wpp_desktop.panel_dialogs import (
+    CascadeDialog, ConnectionDialog, DirectAccountDialog, NodeAddDialog, SubscriptionDialog,
+)
 from wpp_desktop.theme import palette
 from wpp_desktop.wizard_connect import ConnectWizard
 
@@ -93,22 +98,202 @@ def test_all_pages_navigate_on_empty_profile(window, ctx, qapp):
     assert panel.empty_page.isHidden()
 
 
-def test_panel_is_readonly_inventory(window, ctx, qapp):
+def test_panel_control_inventory_and_actions(window, ctx, qapp):
     sid = connect_fixture_server(ctx.core)
     window.navigate("panel", {})
     settle(qapp, rounds=3)
     page = window.pages["panel"]
     assert page.current_server()["id"] == sid
-    assert page.proto_table.rowCount() == len(PROTOCOL_CATALOG)
+    assert page.proto_table.rowCount() == len(ctx.core.db.protocols(sid)) == 9
     assert page.users_table.rowCount() == 4
     assert page.subs_table.rowCount() == 2
     assert page.cascade_table.rowCount() == 1
     assert page.ports_table.rowCount() == len(PORT_SPECS)
-    # На странице больше нет кнопок создания/редактирования данных панели.
-    for name in ("add_user_button", "add_sub_button", "add_node_button", "add_cascade_button", "fill_demo_button"):
-        assert not hasattr(page, name), name
-    assert page.proto_hint.text() == "Только просмотр · изменения в веб-панели"
-    assert page.proto_summary.text().endswith(f"из {len(PROTOCOL_CATALOG)}")
+    for name in ("add_connection_button", "add_user_button", "add_sub_button", "add_node_button"):
+        assert hasattr(page, name), name
+        assert getattr(page, name).isEnabled(), name
+    assert not hasattr(page, "fill_demo_button")
+    assert page.proto_hint.text() == "Изменения применяются панелью WPP"
+    assert page.proto_summary.text() == "5 включено из 9"
+    assert page.users_table.columnCount() == 7 and page.subs_table.columnCount() == 7
+
+
+def test_panel_readonly_disables_mutations(window, ctx, qapp):
+    connect_fixture_server(ctx.core, management_mode="monitor")
+    window.navigate("panel", {})
+    settle(qapp, rounds=3)
+    page = window.pages["panel"]
+    for name in ("add_connection_button", "add_user_button", "add_sub_button", "add_node_button"):
+        assert hasattr(page, name) and not getattr(page, name).isEnabled(), name
+    assert page._is_editable(page.current_server()) is False
+    # Ссылки/ключи остаются доступными для чтения; кнопки изменения не показываются.
+    assert not hasattr(page, "fill_demo_button")
+
+
+SAMPLE_CONNECTIONS = [
+    {"id": "vless-direct", "name": "VLESS XHTTP · напрямую", "protocol": "vless", "enabled": True,
+     "config": {"route": "direct", "provider": "custom", "fingerprint": "chrome", "public_host": "", "sni": "", "host_header": ""}},
+    {"id": "hysteria-primary", "name": "Hysteria2 · основной", "protocol": "hysteria", "enabled": True,
+     "config": {"port": 8443}},
+    {"id": "awg31-primary", "name": "AWG 3.1", "protocol": "awg31", "enabled": True, "config": {"port": 0}},
+    {"id": "web-primary", "name": "Web Proxy", "protocol": "web", "enabled": True, "config": {"port": 0}},
+]
+
+
+def test_panel_dialogs_collect_real_wpp_parameters(qapp, ctx):
+    dialog = ConnectionDialog(None)
+    dialog.name_edit.setText("Новый VLESS")
+    dialog.protocol_combo.setCurrentIndex(dialog.protocol_combo.findData("vless"))
+    dialog.route_combo.setCurrentIndex(dialog.route_combo.findData("cdn"))
+    dialog.provider_combo.setCurrentIndex(dialog.provider_combo.findData("selectel"))
+    dialog.public_host_edit.setText("cdn.example.com")
+    values = dialog.values()
+    assert values["connection_id"] == "" and values["protocol"] == "vless"
+    assert values["route"] == "cdn" and values["provider"] == "selectel"
+    assert values["public_host"] == "cdn.example.com" and values["port"] is None
+
+    editing = ConnectionDialog(None, connection=dict(SAMPLE_CONNECTIONS[0]))
+    assert not editing.protocol_combo.isEnabled()
+    assert editing.values()["connection_id"] == "vless-direct"
+    assert editing.values()["route"] == "direct"
+    hysteria = ConnectionDialog(None, connection=dict(SAMPLE_CONNECTIONS[1]))
+    assert hysteria.values()["protocol"] == "hysteria" and hysteria.values()["port"] == 8443
+
+    subscription = {"id": "sub-1", "name": "Семья", "max_devices": 3, "enabled": True,
+                    "failover_enabled": False, "connections": [{"id": "vless-direct"}]}
+    edit_sub = SubscriptionDialog(None, connections=SAMPLE_CONNECTIONS, subscription=subscription)
+    values = edit_sub.values()
+    assert values["subscription_id"] == "sub-1" and values["name"] == "Семья"
+    assert values["max_devices"] == 3 and values["connection_ids"] == ["vless-direct"]
+    assert values["failover_enabled"] is False
+    new_sub = SubscriptionDialog(None, connections=SAMPLE_CONNECTIONS)
+    assert set(new_sub.values()["connection_ids"]) == {"vless-direct", "hysteria-primary"}
+
+    account = DirectAccountDialog(None, connections=SAMPLE_CONNECTIONS)
+    account.name_edit.setText("Телефон")
+    account.protocol_combo.setCurrentIndex(account.protocol_combo.findData("hysteria"))
+    assert account.values()["protocol"] == "hysteria"
+    assert account.values()["connection_id"] == "hysteria-primary"
+    account.protocol_combo.setCurrentIndex(account.protocol_combo.findData("web"))
+    assert account.values()["connection_id"] == ""
+
+    sid = connect_fixture_server(ctx.core)
+    server = ctx.core.server(sid)
+    edit_server = EditServerDialog(None, server=server)
+    edit_server.name_edit.setText("Переименованный VPS")
+    edit_server.tags_edit.setText("основной, test")
+    edit_server.mode_combo.setCurrentIndex(edit_server.mode_combo.findData("readonly"))
+    values = edit_server.values()
+    assert values["name"] == "Переименованный VPS" and values["tags"] == "основной, test"
+    assert values["management_mode"] == "readonly" and values["host"] == server["host"]
+
+    node = NodeAddDialog(None)
+    node.token_edit.setText("wppnode1-token")
+    assert node.values() == {"connection_token": "wppnode1-token"}
+
+    cascade_connections = [{
+        "id": "vless-direct", "name": "VLESS", "protocol": "vless", "enabled": True,
+        "config": {"cascade": {"mode": "two", "nodes": ["node-1"]}},
+    }]
+    cascade_nodes = [{"id": "node-1", "name": "Финляндия", "domain": "node.example.com", "enabled": True}]
+    cascade = CascadeDialog(None, connections=cascade_connections, nodes=cascade_nodes)
+    values = cascade.values()
+    assert values["connection_id"] == "vless-direct" and values["connection_name"] == "VLESS"
+    assert values["mode"] == "two" and values["node_ids"] == ["node-1"]
+    cascade.mode_combo.setCurrentIndex(cascade.mode_combo.findData("three"))
+    cascade.middle_combo.setCurrentIndex(0)
+    cascade.exit_combo.setCurrentIndex(0)
+    assert cascade.values()["node_ids"] == ["node-1", "node-1"]  # _save отклонит одинаковые ноды
+
+
+def test_panel_page_actions_wire_dialogs_to_core(window, ctx, qapp, monkeypatch):
+    import wpp_desktop.pages.panel as panel_module
+    from types import SimpleNamespace
+    core = ctx.core
+    connect_fixture_server(core)
+    window.navigate("panel", {})
+    settle(qapp, rounds=3)
+    page = window.pages["panel"]
+    requests = []
+
+    def fake_remote(server_id, request, progress=None, timeout=240):
+        requests.append(request)
+        return {"ok": True}
+
+    monkeypatch.setattr(core, "_panel_remote", fake_remote)
+    monkeypatch.setattr(core, "scan_server", lambda server_id, progress=None: sample_scan())
+    monkeypatch.setattr(core, "panel_state", lambda server_id: {
+        "connections": SAMPLE_CONNECTIONS, "nodes": [{"id": "node-1", "name": "Финляндия", "domain": "node.example.com", "enabled": True}],
+    })
+
+    class FakeOperationDialog:
+        def __init__(self, parent, *, fn, success_text, **kwargs):
+            self.fn = fn
+            self.result = None
+
+        def exec(self):
+            self.result = self.fn(lambda *_: None)
+            return 1
+
+    monkeypatch.setattr(panel_module, "OperationDialog", FakeOperationDialog)
+
+    class FakeDialog:
+        DialogCode = SimpleNamespace(Accepted=1)
+        payload: dict = {}
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def exec(self):
+            return 1
+
+        def values(self):
+            return dict(self.payload)
+
+    class FakeConnection(FakeDialog):
+        payload = {
+            "connection_id": "", "name": "API VLESS", "protocol": "vless", "route": "direct",
+            "provider": "custom", "public_host": "", "sni": "", "host_header": "",
+            "fingerprint": "chrome", "port": None, "extra_transport": "",
+        }
+
+    class FakeUser(FakeDialog):
+        payload = {"name": "API user", "protocol": "web", "connection_id": "", "devices": 1,
+                   "traffic_limit_gb": 0.0, "mtproto_port": None}
+
+    class FakeSubscription(FakeDialog):
+        payload = {"subscription_id": "", "name": "API subscription", "max_devices": 2,
+                   "connection_ids": ["vless-direct"], "failover_enabled": True}
+
+    class FakeCascade(FakeDialog):
+        payload = {"connection_id": "vless-direct", "connection_name": "VLESS", "mode": "two",
+                   "node_ids": ["0123456789abcdef"]}
+
+    class FakeNode(FakeDialog):
+        payload = {"connection_token": "wppnode1-token"}
+
+    monkeypatch.setattr(panel_module, "ConnectionDialog", FakeConnection)
+    monkeypatch.setattr(panel_module, "DirectAccountDialog", FakeUser)
+    monkeypatch.setattr(panel_module, "SubscriptionDialog", FakeSubscription)
+    monkeypatch.setattr(panel_module, "CascadeDialog", FakeCascade)
+    monkeypatch.setattr(panel_module, "NodeAddDialog", FakeNode)
+
+    page._add_connection()
+    assert requests[-1]["endpoint"] == "/connection-action"
+    assert requests[-1]["form"]["name"] == "API VLESS"
+    page._add_user()
+    assert requests[-1]["endpoint"] == "/create-account"
+    assert requests[-1]["form"]["kind"] == "web"
+    page._add_subscription()
+    assert requests[-1]["endpoint"] == "/subscription-action"
+    assert requests[-1]["form"]["operation"] == "create"
+    page._configure_cascade()
+    assert requests[-1]["endpoint"] == "/cascade-action"
+    assert json.loads(requests[-1]["form"]["cascade"]) == {"mode": "two", "nodes": ["0123456789abcdef"]}
+    page._add_node()
+    assert requests[-1]["endpoint"] == "/node-action"
+    assert requests[-1]["form"]["connection_token"] == "wppnode1-token"
+    assert "wppnode1-token" not in json.dumps(ctx.core.db.logs(200), ensure_ascii=False)
 
 
 def test_connect_existing_wizard_auto_flow(ctx, qapp, monkeypatch):

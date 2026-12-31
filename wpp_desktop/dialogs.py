@@ -377,6 +377,147 @@ class CredentialsDialog(QDialog):
         }
 
 
+class EditServerDialog(QDialog):
+    """Редактирование записи VPS: адрес, SSH-доступы, теги и режим управления."""
+
+    def __init__(self, parent: QWidget | None, *, server: dict):
+        super().__init__(parent)
+        self.server = dict(server)
+        self.setWindowTitle("Редактировать VPS")
+        self.setModal(True)
+        self.setMinimumWidth(620)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 22, 24, 20)
+        outer.setSpacing(12)
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(IconTile("server", "blue", 42, 20))
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        col.addWidget(label("Редактировать VPS", "h2"))
+        col.addWidget(label("Пароли и ключи не показываются. Пустые поля оставляют сохранённые доступы без изменений.", "muted", wrap=True))
+        head.addLayout(col, 1)
+        outer.addLayout(head)
+        form = _form()
+        self.name_edit = QLineEdit(str(server.get("name", "")))
+        self.name_edit.setPlaceholderText("Например, Франкфурт · основной")
+        self.host_edit = QLineEdit(str(server.get("host", "")))
+        self.port_spin = QSpinBox()
+        self.port_spin.setRange(1, 65535)
+        self.port_spin.setValue(int(server.get("ssh_port", 22) or 22))
+        self.user_edit = QLineEdit(str(server.get("ssh_user", "root") or "root"))
+        self.auth_combo = QComboBox()
+        self.auth_combo.addItem("Пароль SSH", "password")
+        self.auth_combo.addItem("Приватный SSH-ключ", "key")
+        self.auth_combo.setCurrentIndex(max(0, self.auth_combo.findData(server.get("auth_type", "password"))))
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setPlaceholderText("Оставьте пусто, чтобы не менять пароль")
+        self.key_edit = QLineEdit(str(server.get("key_path", "") or ""))
+        self.key_edit.setPlaceholderText("~/.ssh/id_ed25519 или путь к ключу")
+        key_row = QWidget()
+        key_layout = QHBoxLayout(key_row)
+        key_layout.setContentsMargins(0, 0, 0, 0)
+        key_layout.setSpacing(6)
+        key_layout.addWidget(self.key_edit, 1)
+        browse = button("Обзор…", variant="secondary")
+        browse.clicked.connect(self._browse_key)
+        key_layout.addWidget(browse)
+        self.key_row = key_row
+        self.passphrase_edit = QLineEdit()
+        self.passphrase_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.passphrase_edit.setPlaceholderText("Оставьте пусто, чтобы не менять парольную фразу")
+        self.tags_edit = QLineEdit(str(server.get("tags", "") or ""))
+        self.tags_edit.setPlaceholderText("Через запятую: основной, production")
+        self.environment_combo = QComboBox()
+        for value, caption in (("production", "Production"), ("staging", "Staging"), ("development", "Development")):
+            self.environment_combo.addItem(caption, value)
+        current_env = str(server.get("environment", "production") or "production")
+        if self.environment_combo.findData(current_env) < 0:
+            self.environment_combo.addItem(current_env, current_env)
+        self.environment_combo.setCurrentIndex(max(0, self.environment_combo.findData(current_env)))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Управлять как есть", "manage")
+        self.mode_combo.addItem("Только мониторинг", "readonly")
+        self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(server.get("management_mode", "manage"))))
+
+        self._name_label = _field_label("Название")
+        self._host_label = _field_label("IP-адрес или домен")
+        self._port_label = _field_label("SSH-порт")
+        self._user_label = _field_label("SSH-логин")
+        self._auth_label = _field_label("Способ входа")
+        self._password_label = _field_label("Пароль SSH")
+        self._key_label = _field_label("Приватный SSH-ключ")
+        self._passphrase_label = _field_label("Парольная фраза ключа")
+        form.addRow(self._name_label, self.name_edit)
+        form.addRow(self._host_label, self.host_edit)
+        form.addRow(self._port_label, self.port_spin)
+        form.addRow(self._user_label, self.user_edit)
+        form.addRow(self._auth_label, self.auth_combo)
+        form.addRow(self._password_label, self.password_edit)
+        form.addRow(self._key_label, self.key_row)
+        form.addRow(self._passphrase_label, self.passphrase_edit)
+        form.addRow(_field_label("Теги"), self.tags_edit)
+        form.addRow(_field_label("Окружение"), self.environment_combo)
+        form.addRow(_field_label("Режим управления"), self.mode_combo)
+        outer.addLayout(form)
+        outer.addWidget(Banner(
+            "Если изменить IP-адрес или домен VPS, локальная карта и импортированная инвентаризация будут очищены — пересканируйте сервер. "
+            "Смена имени, тегов, SSH-порта или доступов карту не сбрасывает.",
+            "info", icon_name="info",
+        ))
+        self.auth_combo.currentIndexChanged.connect(self._auth_changed)
+        self._auth_changed()
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = button("Отмена", variant="secondary")
+        cancel.clicked.connect(self.reject)
+        save = button("Сохранить VPS", icon_name="check", variant="primary")
+        save.clicked.connect(self._save)
+        row.addWidget(cancel)
+        row.addWidget(save)
+        outer.addLayout(row)
+
+    def _auth_changed(self) -> None:
+        is_key = self.auth_combo.currentData() == "key"
+        for widget in (self._password_label, self.password_edit):
+            widget.setVisible(not is_key)
+        for widget in (self._key_label, self.key_row, self._passphrase_label, self.passphrase_edit):
+            widget.setVisible(is_key)
+
+    def _browse_key(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Выберите приватный SSH-ключ", str(Path.home() / ".ssh"), "Все файлы (*)")
+        if path:
+            self.key_edit.setText(path)
+
+    def _save(self) -> None:
+        if not self.name_edit.text().strip():
+            MessageDialog(self, "Не указано имя", "Введите имя VPS.", tone="warn").exec()
+            return
+        if not self.host_edit.text().strip():
+            MessageDialog(self, "Не указан адрес", "Введите IP-адрес или домен VPS.", tone="warn").exec()
+            return
+        if self.auth_combo.currentData() == "key" and not self.key_edit.text().strip():
+            MessageDialog(self, "Не указан ключ", "Выберите файл приватного SSH-ключа.", tone="warn").exec()
+            return
+        self.accept()
+
+    def values(self) -> dict:
+        return {
+            "name": self.name_edit.text().strip(),
+            "host": self.host_edit.text().strip(),
+            "ssh_port": self.port_spin.value(),
+            "ssh_user": self.user_edit.text().strip(),
+            "auth_type": self.auth_combo.currentData(),
+            "password": self.password_edit.text(),
+            "key_path": self.key_edit.text().strip(),
+            "passphrase": self.passphrase_edit.text(),
+            "tags": self.tags_edit.text().strip(),
+            "environment": self.environment_combo.currentData(),
+            "management_mode": self.mode_combo.currentData(),
+        }
+
+
 class OperationDialog(QDialog):
     """Модальное выполнение длительной операции с живым журналом и прогрессом."""
 

@@ -324,9 +324,9 @@ def parse_inventory(files: dict[str, str]) -> dict:
         seen_protocols.add(protocol_id)
         inventory["protocols"].append({
             "remote_id": str(row.get("id") or code), "code": code,
-            "name": row.get("name") or spec["name"], "enabled": True,
+            "name": row.get("name") or spec["name"], "enabled": row.get("enabled", True) is not False,
             "port": int(cfg.get("port") or spec["port"]), "transport": str(cfg.get("transport") or spec["transport"]).lower(),
-            "status": "running", "config": safe_cfg,
+            "status": "running" if row.get("enabled", True) is not False else "stopped", "config": safe_cfg,
         })
     subscriptions = []
     for raw in _rows(users_doc, "subscriptions"):

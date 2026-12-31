@@ -40,6 +40,13 @@ from .discovery import (
     diff_snapshots,
     live_scan,
 )
+from .panel_api import (
+    CONNECTION_PROTOCOLS,
+    DIRECT_ACCOUNT_PROTOCOLS,
+    PANEL_WRITE_ENDPOINTS,
+    build_remote_script,
+    parse_remote_output,
+)
 from .security import (
     SecretStore,
     ValidationError,
@@ -315,6 +322,96 @@ class Core:
         self.log("Доступы обновлены", details="Секреты сохранены в защищённом хранилище", server=server)
         self.emit("servers")
 
+    def update_server_record(
+        self,
+        server_id: str,
+        *,
+        name: str,
+        host: str,
+        ssh_port: int = 22,
+        ssh_user: str = "root",
+        auth_type: str = "password",
+        password: str = "",
+        key_path: str = "",
+        passphrase: str = "",
+        tags: str = "",
+        environment: str = "production",
+        management_mode: str = "manage",
+    ) -> dict:
+        """Редактирует запись VPS: имя, адрес, SSH-доступы, теги и режим.
+
+        Смена host считается переходом на другой сервер: локальная карта и
+        инвентаризация старого хоста очищаются до нового сканирования.
+        Смена имени, тегов, порта или доступов карту не сбрасывает.
+        """
+        server = self.server(server_id)
+        if not server:
+            raise OperationError("Сервер не найден", code="not_found")
+        name = (name or "").strip() or server.get("name") or host
+        try:
+            host = validate_host(host)
+            ssh_port = validate_ssh_port(ssh_port)
+            ssh_user = validate_username(ssh_user)
+            auth_type = "key" if auth_type == "key" else "password"
+            if auth_type == "key":
+                path = str(Path(key_path).expanduser()) if key_path else server.get("key_path", "")
+                if not path or not Path(path).is_file():
+                    raise ValidationError("Файл SSH-ключа не найден")
+                key_path = path
+            else:
+                key_path = server.get("key_path", "")
+            if len(name) > 120 or any(ord(c) < 32 for c in name):
+                raise ValidationError("Имя сервера должно быть от 1 до 120 символов")
+        except ValidationError as exc:
+            raise OperationError(str(exc), code="validation") from exc
+        if self._duplicate(host, ssh_port, exclude_id=server_id):
+            raise OperationError(
+                f"Сервер {host}:{ssh_port} уже добавлен в список. Откройте существующую запись.",
+                code="duplicate",
+            )
+        password = password or ""
+        passphrase = passphrase or ""
+        if auth_type == "password" and not password and not self.secrets.get("ssh_password", server_id):
+            raise OperationError("Укажите пароль SSH для выбранного способа входа", code="validation")
+        environment = (environment or "production").strip()[:32] or "production"
+        tags = ",".join(dict.fromkeys(t.strip() for t in (tags or "").split(",") if t.strip()))[:200]
+        management_mode = "readonly" if management_mode in ("monitor", "readonly") else "manage"
+        host_changed = host != str(server.get("host", "")).lower()
+        fields: dict[str, Any] = {
+            "name": name, "host": host, "ssh_port": ssh_port, "ssh_user": ssh_user,
+            "auth_type": auth_type, "key_path": key_path, "tags": tags,
+            "environment": environment, "management_mode": management_mode,
+        }
+        if host_changed:
+            fields.update({
+                "wpp_installed": 0, "wpp_version": "", "latest_version": self.latest_stable(),
+                "domain": "", "panel_url": "", "panel_login": "", "status": "unknown",
+                "os_name": "", "arch": "", "tmp_free_mb": None, "vartmp_free_mb": None,
+                "users_count": 0, "traffic_today": 0.0, "snapshot_json": "{}", "drift_json": "[]",
+                "ports_json": "[]", "firewall_json": "{}", "cert_json": "{}", "last_seen": "",
+            })
+        with self.db.transaction():
+            self.db.update_server(server_id, **fields)
+            if auth_type == "password":
+                if password:
+                    self.secrets.set("ssh_password", server_id, password)
+            else:
+                self.secrets.delete("ssh_password", server_id)
+            if passphrase:
+                self.secrets.set("ssh_key_passphrase", server_id, passphrase)
+            if host_changed:
+                for table in ("protocols", "users", "subscriptions", "nodes", "cascades"):
+                    self.db.execute(f"DELETE FROM {table} WHERE server_id=?", (server_id,))
+                self.secrets.delete("panel_password", server_id)
+        self.log(
+            "Запись VPS изменена",
+            details=f"{name} · {ssh_user}@{host}:{ssh_port} · режим: {management_mode}"
+            + (" · адрес изменён, карта очищена" if host_changed else ""),
+            server={"id": server_id, "name": name},
+        )
+        self.emit("servers")
+        return self.server(server_id) or {}
+
     def credentials_payload(self, server_id: str) -> dict:
         server = self.server(server_id)
         if not server:
@@ -566,6 +663,383 @@ class Core:
         if not server.get("wpp_installed"):
             raise OperationError("На сервере не установлена панель WPP", code="not_installed")
         return server
+
+    # ------------------------------------------------------------------
+    # Управление содержимым установленной панели WPP
+    # ------------------------------------------------------------------
+    def _panel_remote(self, server_id: str, request: dict, *, progress: Progress = None, timeout: int = 240) -> dict:
+        server = self.server(server_id)
+        if not server:
+            raise OperationError("Сервер не найден", code="not_found")
+        if not server.get("linked"):
+            raise OperationError("Сервер отвязан локально", code="unlinked")
+        if not server.get("wpp_installed"):
+            raise OperationError("На сервере не установлена панель WPP", code="not_installed")
+        script = build_remote_script(request)
+        _emit(progress, "Запрос к панели WPP через SSH…")
+        try:
+            client = self._server_command_client(server)
+            output = client.run("python3 -", timeout=timeout, retries=1, stdin_data=script)
+        except SSHError as exc:
+            raise OperationError(
+                "Не удалось выполнить операцию панели WPP: " + (str(exc).splitlines()[0][:240] if str(exc) else "SSH-ошибка"),
+                code="panel_ssh",
+            ) from exc
+        try:
+            result = parse_remote_output(output)
+        except ValueError as exc:
+            snippet = redact((output or "")[-400:]).strip()
+            raise OperationError(
+                "Панель WPP не вернула результат операции." + (" Вывод: " + snippet if snippet else ""),
+                code="panel_failed",
+            ) from exc
+        if not result.get("ok"):
+            raise OperationError(
+                str(result.get("message") or "Панель WPP отклонила операцию."),
+                code="panel_failed", extra={"status": result.get("status")},
+            )
+        return result
+
+    def panel_state(self, server_id: str) -> dict:
+        """Текущее состояние подключений, клиентов, нод и мостов WPP (без секретов)."""
+        return self._panel_remote(server_id, {"action": "state"}, timeout=90)
+
+    def panel_links(self, server_id: str) -> dict:
+        """Ссылки подписок и прямых клиентов. Возвращаются только в GUI, не в журнал."""
+        return self._panel_remote(server_id, {"action": "links"}, timeout=120)
+
+    def _panel_write(self, server_id: str, endpoint: str, form: dict, *, action: str,
+                     details: str = "", progress: Progress = None, timeout: int = 300) -> dict:
+        if endpoint not in PANEL_WRITE_ENDPOINTS:
+            raise OperationError("Операция панели WPP не разрешена", code="validation")
+        server = self._require_mutable(server_id, "изменение данных панели WPP")
+        _emit(progress, "Отправка операции в панель WPP…")
+        result = self._panel_remote(
+            server_id,
+            {"action": "post", "endpoint": endpoint, "form": form},
+            progress=progress, timeout=timeout,
+        )
+        self.log("Панель WPP: " + action, details=details, server=server)
+        resynced = False
+        refresh_error = ""
+        try:
+            _emit(progress, "Обновление локальной карты сервера…")
+            scan = self.scan_server(
+                server_id,
+                progress=(lambda stage, line: _emit(progress, line)) if progress else None,
+            )
+            self.apply_scan(server_id, scan, import_data=True)
+            resynced = True
+        except Exception as exc:  # noqa: BLE001
+            refresh_error = redact(str(exc))[:300]
+            self.log("Не удалось обновить карту после операции панели", "warn", refresh_error, server=server, level="warn", silent=True)
+        result.update({"resynced": resynced, "refresh_error": refresh_error})
+        self.emit("servers")
+        return result
+
+    # -- подключения / протоколы -----------------------------------------
+    def save_connection(
+        self, server_id: str, *,
+        connection_id: str = "", name: str, protocol: str,
+        route: str = "direct", provider: str = "custom", public_host: str = "",
+        sni: str = "", host_header: str = "", fingerprint: str = "chrome",
+        port: int | None = None, extra_transport: str = "",
+        progress: Progress = None,
+    ) -> dict:
+        protocol = (protocol or "").strip().lower()
+        name = (name or "").strip()
+        if protocol not in CONNECTION_PROTOCOLS:
+            raise OperationError("Неизвестный протокол подключения", code="validation")
+        if not name or len(name) > 80:
+            raise OperationError("Укажите название подключения длиной до 80 символов", code="validation")
+        form = {"operation": "save", "id": connection_id or "", "name": name, "protocol": protocol}
+        if protocol == "vless":
+            if route not in ("direct", "cdn"):
+                raise OperationError("Неизвестный маршрут VLESS", code="validation")
+            if provider not in ("beget", "selectel", "yandex", "vk", "timeweb", "custom"):
+                raise OperationError("Неизвестный CDN-провайдер", code="validation")
+            if fingerprint not in ("chrome", "firefox", "safari", "edge", "random", "randomized"):
+                raise OperationError("Неизвестный TLS fingerprint", code="validation")
+            form.update({
+                "route": route, "provider": provider, "public_host": (public_host or "").strip(),
+                "sni": (sni or "").strip(), "host_header": (host_header or "").strip(),
+                "fingerprint": fingerprint,
+            })
+        else:
+            if protocol == "mieru":
+                transport = (extra_transport or "TCP").upper()
+                if transport not in ("TCP", "UDP"):
+                    raise OperationError("Mieru поддерживает TCP или UDP", code="validation")
+                form["extra_transport"] = transport
+            if port is not None:
+                try:
+                    port_value = int(port)
+                except (TypeError, ValueError) as exc:
+                    raise OperationError("Порт должен быть числом", code="validation") from exc
+                if not 0 <= port_value <= 65535:
+                    raise OperationError("Порт должен быть в диапазоне 0–65535", code="validation")
+                form["port"] = str(port_value)
+            elif not connection_id:
+                defaults = {"hysteria": 8443, "naive": 53000, "mieru": 54000}
+                form["port"] = str(defaults.get(protocol, 0))
+        details = f"{name} · {protocol}"
+        if protocol == "vless":
+            details += f" · {route}" + (f" · {provider}" if route == "cdn" else "")
+        return self._panel_write(
+            server_id, "/connection-action", form,
+            action=("подключение создано" if not connection_id else "подключение изменено"),
+            details=details, progress=progress,
+        )
+
+    def clone_connection(self, server_id: str, connection_id: str, progress: Progress = None) -> dict:
+        if not connection_id:
+            raise OperationError("Не выбрано подключение", code="validation")
+        return self._panel_write(
+            server_id, "/connection-action", {"operation": "clone", "id": connection_id},
+            action="подключение клонировано", details=connection_id, progress=progress,
+        )
+
+    def toggle_connection(self, server_id: str, connection_id: str, progress: Progress = None) -> dict:
+        return self._panel_write(
+            server_id, "/connection-action", {"operation": "toggle", "id": connection_id},
+            action="состояние подключения изменено", details=connection_id, progress=progress,
+        )
+
+    def delete_connection(self, server_id: str, connection_id: str, progress: Progress = None) -> dict:
+        return self._panel_write(
+            server_id, "/connection-action", {"operation": "delete", "id": connection_id},
+            action="подключение удалено", details=connection_id, progress=progress,
+        )
+
+    # -- подписки ----------------------------------------------------------
+    @staticmethod
+    def _validate_subscription_ids(connection_ids: Iterable[str]) -> list[str]:
+        ids: list[str] = []
+        for raw in connection_ids:
+            value = str(raw)
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,63}", value):
+                raise OperationError("Некорректное подключение для подписки", code="validation")
+            if value not in ids:
+                ids.append(value)
+        if not ids:
+            raise OperationError("Выберите хотя бы одно подключение VLESS или Hysteria2", code="validation")
+        return ids
+
+    def create_subscription(
+        self, server_id: str, *, name: str, max_devices: int = 0,
+        connection_ids: Iterable[str] = (), failover_enabled: bool = True,
+        progress: Progress = None,
+    ) -> dict:
+        name = (name or "").strip()
+        if not name or len(name) > 80:
+            raise OperationError("Укажите имя подписки длиной до 80 символов", code="validation")
+        try:
+            limit = int(max_devices)
+        except (TypeError, ValueError) as exc:
+            raise OperationError("Лимит устройств должен быть целым числом", code="validation") from exc
+        if not 0 <= limit <= 20:
+            raise OperationError("Лимит устройств должен быть от 0 до 20", code="validation")
+        form: dict[str, str] = {
+            "operation": "create", "name": name, "max_devices": str(limit),
+            "failover_enabled": "1" if failover_enabled else "0",
+        }
+        for cid in self._validate_subscription_ids(connection_ids):
+            form["connection_" + cid] = "1"
+        return self._panel_write(
+            server_id, "/subscription-action", form,
+            action="подписка создана", details=f"{name} · устройств: {limit}", progress=progress,
+        )
+
+    def update_subscription(
+        self, server_id: str, *, subscription_id: str, name: str, max_devices: int = 0,
+        connection_ids: Iterable[str] = (), failover_enabled: bool = True,
+        progress: Progress = None,
+    ) -> dict:
+        name = (name or "").strip()
+        if not subscription_id:
+            raise OperationError("Не выбрана подписка", code="validation")
+        if not name or len(name) > 80:
+            raise OperationError("Укажите имя подписки длиной до 80 символов", code="validation")
+        try:
+            limit = int(max_devices)
+        except (TypeError, ValueError) as exc:
+            raise OperationError("Лимит устройств должен быть целым числом", code="validation") from exc
+        if not 0 <= limit <= 20:
+            raise OperationError("Лимит устройств должен быть от 0 до 20", code="validation")
+        form: dict[str, str] = {
+            "operation": "update", "id": subscription_id, "name": name, "max_devices": str(limit),
+            "failover_present": "1", "failover_enabled": "1" if failover_enabled else "0",
+            "connections_present": "1",
+        }
+        for cid in self._validate_subscription_ids(connection_ids):
+            form["connection_" + cid] = "1"
+        return self._panel_write(
+            server_id, "/subscription-action", form,
+            action="подписка изменена", details=f"{name} · устройств: {limit}", progress=progress,
+        )
+
+    def subscription_action(
+        self, server_id: str, subscription_id: str, operation: str, *,
+        device_id: str = "", progress: Progress = None,
+    ) -> dict:
+        if operation not in ("toggle", "rotate", "delete", "revoke", "allow"):
+            raise OperationError("Недопустимая операция подписки", code="validation")
+        if operation in ("revoke", "allow") and not device_id:
+            raise OperationError("Не выбрано устройство", code="validation")
+        form = {"operation": operation, "id": subscription_id}
+        if device_id:
+            form["device_id"] = device_id
+        labels = {
+            "toggle": "доступ подписки переключён", "rotate": "ссылка подписки заменена",
+            "delete": "подписка удалена", "revoke": "устройство отозвано", "allow": "устройство разрешено",
+        }
+        return self._panel_write(
+            server_id, "/subscription-action", form,
+            action=labels[operation], details=subscription_id, progress=progress,
+        )
+
+    def rename_subscription_device(self, server_id: str, subscription_id: str, device_id: str, name: str,
+                                   progress: Progress = None) -> dict:
+        name = (name or "").strip()
+        if not name or len(name) > 40:
+            raise OperationError("Имя устройства должно быть от 1 до 40 символов", code="validation")
+        return self._panel_write(
+            server_id, "/subscription-action",
+            {"operation": "rename-device", "id": subscription_id, "device_id": device_id, "name": name},
+            action="устройство подписки переименовано", details=subscription_id, progress=progress,
+        )
+
+    # -- прямые пользователи ----------------------------------------------
+    def create_direct_account(
+        self, server_id: str, *, name: str, protocol: str, connection_id: str = "",
+        devices: int = 1, traffic_limit_gb: float = 0.0, mtproto_port: int | None = None,
+        progress: Progress = None,
+    ) -> dict:
+        name = (name or "").strip()
+        protocol = (protocol or "").strip().lower()
+        if not name or len(name) > 80:
+            raise OperationError("Укажите имя пользователя длиной до 80 символов", code="validation")
+        if protocol not in DIRECT_ACCOUNT_PROTOCOLS:
+            raise OperationError("Неизвестный тип отдельного подключения", code="validation")
+        try:
+            device_count = int(devices)
+        except (TypeError, ValueError) as exc:
+            raise OperationError("Количество устройств должно быть числом", code="validation") from exc
+        if not 1 <= device_count <= 20:
+            raise OperationError("Количество устройств должно быть от 1 до 20", code="validation")
+        try:
+            limit = float(traffic_limit_gb)
+        except (TypeError, ValueError) as exc:
+            raise OperationError("Лимит трафика должен быть числом", code="validation") from exc
+        if not 0 <= limit <= 100000:
+            raise OperationError("Лимит трафика должен быть от 0 до 100000 ГБ", code="validation")
+        if protocol in ("vless", "hysteria", "awg20", "awg31", "naive", "mieru") and not connection_id:
+            raise OperationError("Выберите включённое подключение для этого протокола", code="validation")
+        form: dict[str, str] = {
+            "kind": protocol, "name": name, "direct_devices": str(device_count),
+            "traffic_limit_gb": str(limit),
+        }
+        if connection_id:
+            form["connection_id"] = connection_id
+        if protocol == "mtproto" and mtproto_port is not None:
+            try:
+                port_value = int(mtproto_port)
+            except (TypeError, ValueError) as exc:
+                raise OperationError("Порт MTProto должен быть числом", code="validation") from exc
+            if not 0 <= port_value <= 65535:
+                raise OperationError("Порт MTProto должен быть в диапазоне 0–65535", code="validation")
+            form["mtproto_port"] = str(port_value)
+        return self._panel_write(
+            server_id, "/create-account", form,
+            action="пользователь создан", details=f"{name} · {protocol} · ключей: {device_count}", progress=progress,
+        )
+
+    def set_direct_account_enabled(self, server_id: str, user_id: str, enabled: bool, progress: Progress = None) -> dict:
+        return self._panel_write(
+            server_id, "/client-action",
+            {"kind": "direct", "id": user_id, "operation": "state", "enabled": "1" if enabled else "0"},
+            action="доступ пользователя изменён", details=user_id, progress=progress,
+        )
+
+    def rename_direct_account(self, server_id: str, user_id: str, name: str, progress: Progress = None) -> dict:
+        name = (name or "").strip()
+        if not name or len(name) > 80:
+            raise OperationError("Укажите имя пользователя длиной до 80 символов", code="validation")
+        return self._panel_write(
+            server_id, "/client-action",
+            {"kind": "direct", "id": user_id, "operation": "rename", "name": name},
+            action="пользователь переименован", details=f"{name} · {user_id}", progress=progress,
+        )
+
+    def delete_direct_account(self, server_id: str, user_id: str, progress: Progress = None) -> dict:
+        return self._panel_write(
+            server_id, "/delete-user", {"id": user_id},
+            action="пользователь удалён", details=user_id, progress=progress,
+        )
+
+    # -- ноды --------------------------------------------------------------
+    def add_node(self, server_id: str, connection_token: str, progress: Progress = None) -> dict:
+        connection_token = (connection_token or "").strip()
+        if not connection_token:
+            raise OperationError("Укажите Node API token другой панели", code="validation")
+        return self._panel_write(
+            server_id, "/node-action", {"operation": "add", "connection_token": connection_token},
+            action="нода добавлена", details="нода WPP подключена по Node API token", progress=progress,
+        )
+
+    def delete_node(self, server_id: str, node_id: str, progress: Progress = None) -> dict:
+        if not node_id:
+            raise OperationError("Не выбрана нода", code="validation")
+        return self._panel_write(
+            server_id, "/node-action", {"operation": "delete", "id": node_id},
+            action="нода удалена", details=node_id, progress=progress,
+        )
+
+    def set_node_location(self, server_id: str, country_code: str, country_name: str, name: str = "",
+                          progress: Progress = None) -> dict:
+        country_code = (country_code or "").strip().lower()
+        if not re.fullmatch(r"[a-z]{2}", country_code):
+            raise OperationError("Код страны должен состоять из двух латинских букв", code="validation")
+        label = (country_name or "").strip()[:80]
+        if not label:
+            raise OperationError("Укажите название страны", code="validation")
+        form = {"operation": "location", "country_code": country_code, "country_name": label,
+                "name": (name or label)[:80]}
+        return self._panel_write(
+            server_id, "/node-action", form,
+            action="страна ноды изменена", details=f"{country_code} · {label}", progress=progress,
+        )
+
+    # -- мост между панелями/нодами ---------------------------------------
+    def save_cascade(self, server_id: str, *, connection_id: str, connection_name: str,
+                     mode: str, node_ids: Iterable[str] = (), progress: Progress = None) -> dict:
+        mode = (mode or "direct").strip().lower()
+        if mode not in ("direct", "two", "three"):
+            raise OperationError("Неизвестный режим моста", code="validation")
+        ids: list[str] = []
+        for raw in node_ids:
+            value = str(raw or "").strip()
+            if not value:
+                continue
+            if not re.fullmatch(r"[a-f0-9]{16}", value):
+                raise OperationError("Некорректная нода для моста", code="validation")
+            if value not in ids:
+                ids.append(value)
+        expected = {"direct": 0, "two": 1, "three": 2}[mode]
+        if len(ids) != expected:
+            raise OperationError("Выберите все ноды цепочки для выбранного режима моста", code="validation")
+        if mode == "three" and len(set(ids)) != 2:
+            raise OperationError("Каждая нода может участвовать в цепочке только один раз", code="validation")
+        if not connection_id:
+            raise OperationError("Не выбрано подключение для моста", code="validation")
+        plan = json.dumps({"mode": mode, "nodes": ids}, ensure_ascii=False)
+        form = {"operation": "save", "id": connection_id, "name": connection_name, "cascade": plan}
+        return self._panel_write(
+            server_id, "/cascade-action", form,
+            action=("мост настроен" if mode != "direct" else "мост отключён"),
+            details=f"{connection_name} · {mode}" + (f" · ноды: {', '.join(ids)}" if ids else ""),
+            progress=progress,
+        )
 
     # ------------------------------------------------------------------
     # Резервные копии

@@ -1,9 +1,9 @@
-"""Экран «Панель»: инвентаризация установленной панели WPP.
+"""Экран «Панель»: управление установленной панелью WPP.
 
-Страница только для чтения. WPP не предоставляет полного публичного API для
-управления протоколами, пользователями, подписками, нодами и каскадами,
-поэтому все изменения выполняются в веб-панели WPP. Приложение показывает
-последний снимок, полученный по SSH, и открывает панель в браузере.
+Страница показывает последний снимок, полученный по SSH, и позволяет
+создавать, изменять и удалять подключения, пользователей, подписки, ноды и
+мост через внутренний HTTP API самой панели WPP (по SSH). Сложные настройки
+вроде CDN-маршрутизации, сайта и OpenFlux открываются в веб-панели.
 """
 
 from __future__ import annotations
@@ -12,11 +12,16 @@ import json
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QTableWidget,
+    QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QScrollArea, QTableWidget,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
-from ..config import FIREWALL_PROVIDER_NOTE, PORT_SPECS, PROTOCOL_CATALOG, PROTOCOLS_BY_CODE
+from ..config import FIREWALL_PROVIDER_NOTE, PORT_SPECS, PROTOCOLS_BY_CODE
+from ..dialogs import OperationDialog
+from ..panel_dialogs import (
+    AccessLinkDialog, CascadeDialog, ConnectionDialog, DirectAccountDialog, NodeAddDialog,
+    SubscriptionDialog,
+)
 from ..servermap import _open_panel
 from ..theme import palette
 from ..widgets import (
@@ -68,9 +73,9 @@ class PanelPage(BasePage):
         root.setSpacing(12)
         header = PageHeader(
             "Панель WPP",
-            "Инвентаризация установленной панели по данным последнего сканирования. "
-            "Изменения протоколов, пользователей, подписок, нод и каскадов выполняются в веб-панели WPP.",
-            eyebrow="WPP INVENTORY",
+            "Управление подключениями, пользователями и подписками установленной панели WPP. "
+            "Операции выполняются через собственный API панели на VPS, после каждого изменения карта обновляется.",
+            eyebrow="WPP CONTROL",
         )
         self.server_combo = QComboBox()
         self.server_combo.setMinimumWidth(280)
@@ -136,8 +141,11 @@ class PanelPage(BasePage):
         self.proto_summary = label("", "small")
         head.addWidget(self.proto_summary)
         head.addStretch(1)
-        self.proto_hint = label("Только просмотр · изменения в веб-панели", "small")
+        self.proto_hint = label("Изменения применяются панелью WPP", "small")
         head.addWidget(self.proto_hint)
+        self.add_connection_button = button("Добавить подключение", icon_name="plus", variant="primary")
+        self.add_connection_button.clicked.connect(self._add_connection)
+        head.addWidget(self.add_connection_button)
         lay.addLayout(head)
         self.proto_banner_holder = QVBoxLayout()
         lay.addLayout(self.proto_banner_holder)
@@ -166,14 +174,17 @@ class PanelPage(BasePage):
         self.user_search.setFixedWidth(240)
         self.user_search.textChanged.connect(self._render_users)
         head.addWidget(self.user_search)
+        self.add_user_button = button("Добавить пользователя", icon_name="plus", variant="primary")
+        self.add_user_button.clicked.connect(self._add_user)
+        head.addWidget(self.add_user_button)
         lay.addLayout(head)
-        lay.addWidget(label("Создание, изменение и выдача ключей — в веб-панели WPP. Ссылки и секреты в приложение не импортируются.", "small", wrap=True))
+        lay.addWidget(label("Здесь создаются и изменяются отдельные пользователи WPP. Профили подписок управляются на вкладке «Подписки».", "small", wrap=True))
         self.users_banner_holder = QVBoxLayout()
         lay.addLayout(self.users_banner_holder)
         card = Card(margins=(6, 4, 6, 6), spacing=0)
         self.users_table = QTableWidget()
-        setup_table(self.users_table, ["Пользователь", "Протокол", "Лимит", "Трафик", "Статус", "Источник"], stretch_col=0, row_height=58)
-        for col, w in ((1, 148), (2, 104), (3, 96), (4, 110), (5, 138)):
+        setup_table(self.users_table, ["Пользователь", "Протокол", "Лимит", "Трафик", "Статус", "Источник", ""], stretch_col=0, row_height=58)
+        for col, w in ((1, 148), (2, 104), (3, 96), (4, 110), (5, 138), (6, 120)):
             self.users_table.setColumnWidth(col, w)
         self.users_table.setMinimumHeight(280)
         card.body.addWidget(self.users_table)
@@ -192,14 +203,17 @@ class PanelPage(BasePage):
         self.subs_summary = label("", "small")
         head.addWidget(self.subs_summary)
         head.addStretch(1)
+        self.add_sub_button = button("Добавить подписку", icon_name="plus", variant="primary")
+        self.add_sub_button.clicked.connect(self._add_subscription)
+        head.addWidget(self.add_sub_button)
         lay.addLayout(head)
-        lay.addWidget(label("Подписки создаются и изменяются в веб-панели WPP. Здесь показано состояние из последнего сканирования.", "small", wrap=True))
+        lay.addWidget(label("Одна ссылка для выбранных подключений VLESS/Hysteria2; лимит устройств и набор подключений задаются здесь.", "small", wrap=True))
         self.subs_banner_holder = QVBoxLayout()
         lay.addLayout(self.subs_banner_holder)
         card = Card(margins=(6, 4, 6, 6), spacing=0)
         self.subs_table = QTableWidget()
-        setup_table(self.subs_table, ["Подписка", "Протоколы", "Устройства", "Трафик", "Состояние", "Источник"], stretch_col=0, row_height=58)
-        for col, w in ((1, 160), (2, 96), (3, 100), (4, 110), (5, 132)):
+        setup_table(self.subs_table, ["Подписка", "Протоколы", "Устройства", "Трафик", "Состояние", "Источник", ""], stretch_col=0, row_height=58)
+        for col, w in ((1, 160), (2, 96), (3, 100), (4, 110), (5, 132), (6, 130)):
             self.subs_table.setColumnWidth(col, w)
         self.subs_table.setMinimumHeight(280)
         card.body.addWidget(self.subs_table)
@@ -218,9 +232,12 @@ class PanelPage(BasePage):
         self.nodes_summary = label("", "small")
         head.addWidget(self.nodes_summary)
         head.addStretch(1)
+        self.add_node_button = button("Добавить ноду", icon_name="plus", variant="primary")
+        self.add_node_button.clicked.connect(self._add_node)
+        head.addWidget(self.add_node_button)
         lay.addLayout(head)
         lay.addWidget(Banner(
-            "Нода — это другой VPS с установленной WPP и доменом. Ноды добавляются, привязываются и обслуживаются в веб-панели WPP.",
+            "Нода — это другой VPS с установленной WPP и доменом. Для добавления вставьте Node API token с другой панели WPP.",
             "info", icon_name="info",
         ))
         self.nodes_banner_holder = QVBoxLayout()
@@ -246,6 +263,9 @@ class PanelPage(BasePage):
         self.cascade_summary = label("", "small")
         head.addWidget(self.cascade_summary)
         head.addStretch(1)
+        self.add_cascade_button = button("Настроить мост", icon_name="route", variant="primary")
+        self.add_cascade_button.clicked.connect(self._configure_cascade)
+        head.addWidget(self.add_cascade_button)
         lay.addLayout(head)
         self.cascade_banner_holder = QVBoxLayout()
         lay.addLayout(self.cascade_banner_holder)
@@ -375,6 +395,13 @@ class PanelPage(BasePage):
         server = self.current_server()
         if not server:
             return
+        editable = self._is_editable(server)
+        for widget in getattr(self, "add_connection_button", None), getattr(self, "add_user_button", None), \
+                getattr(self, "add_sub_button", None), getattr(self, "add_node_button", None), \
+                getattr(self, "add_cascade_button", None):
+            if widget is not None:
+                widget.setEnabled(editable)
+                widget.setToolTip("" if editable else "Сервер в режиме «Только мониторинг»: изменения отключены")
         self._render_banners(server)
         self._render_protocols(server)
         self._render_users(server)
@@ -383,6 +410,11 @@ class PanelPage(BasePage):
         self._render_cascades(server)
         self._render_domain(server)
         self._render_ports(server)
+
+    @staticmethod
+    def _is_editable(server: dict | None) -> bool:
+        return bool(server and server.get("linked") and server.get("wpp_installed")
+                    and server.get("management_mode") != "readonly")
 
     def _render_banners(self, server: dict) -> None:
         clear_layout(self.banner_holder)
@@ -396,10 +428,14 @@ class PanelPage(BasePage):
             b.actions.addWidget(sync)
             self.banner_holder.addWidget(b)
         if server.get("management_mode") == "readonly":
-            self.banner_holder.addWidget(Banner("Режим «Только мониторинг»: разрешены только просмотр, сканирование и диагностика.", "info", icon_name="eye"))
+            self.banner_holder.addWidget(Banner(
+                "Режим «Только мониторинг»: создание, изменение и удаление данных панели отключены. "
+                "Переключите режим на «Управлять как есть» на экране «Серверы», чтобы управлять WPP из приложения.",
+                "info", icon_name="eye",
+            ))
         self.banner_holder.addWidget(Banner(
-            "Приложение не изменяет протоколы, пользователей, подписки, ноды и каскады на VPS: у WPP нет полного публичного API. "
-            "Эти действия выполняются в веб-панели WPP, а приложение безопасно делает установку, обновление, бэкап, удаление и импорт данных по SSH.",
+            "Подключения, пользователи, подписки и ноды изменяются через API установленной панели WPP — те же операции, что в её веб-интерфейсе. "
+            "Панель сама пересобирает Xray/Caddy и перезапускает службы; после операции приложение обновляет карту сервера.",
             "info", icon_name="info",
         ))
 
@@ -426,41 +462,489 @@ class PanelPage(BasePage):
             _open_panel(self, self.ctx, server)
 
     # ------------------------------------------------------------------
+    # Изменяющие операции панели WPP
+    # ------------------------------------------------------------------
+    def _require_panel_editable(self) -> dict | None:
+        server = self.current_server()
+        if not server:
+            return None
+        if not server.get("linked"):
+            self.message("Сервер отвязан", "Сначала восстановите привязку на экране «Серверы».", tone="warn", icon_name="unlink")
+            return None
+        if server.get("management_mode") == "readonly":
+            self.message(
+                "Режим «Только мониторинг»",
+                "Создание, изменение и удаление данных панели отключены. Переключите режим на «Управлять как есть» на экране «Серверы».",
+                tone="warn", icon_name="eye",
+            )
+            return None
+        if not server.get("wpp_installed"):
+            self.message("На VPS не установлена WPP", "Управление пользователями и подписками доступно после установки панели.", tone="warn", icon_name="alert")
+            return None
+        if not self.ensure_ssh_credentials(server["id"]):
+            return None
+        return server
+
+    def _load_panel_state(self, server_id: str) -> dict | None:
+        try:
+            state = self.core.panel_state(server_id)
+        except Exception as exc:  # noqa: BLE001
+            self.error("Не удалось получить состояние WPP", str(exc))
+            return None
+        if not isinstance(state, dict):
+            self.error("Не удалось получить состояние WPP", "Панель вернула некорректный ответ.")
+            return None
+        return state
+
+    def _run_panel_operation(self, *, title: str, description: str, fn, success_text: str):
+        dialog = OperationDialog(
+            self, title=title, description=description, fn=fn, icon_name="sliders", tone="blue",
+            success_text=success_text, start_text="Операция выполняется через панель WPP…",
+            width=780, height=580,
+        )
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        result = dialog.result
+        if result is not None:
+            if isinstance(result, dict) and result.get("refresh_error"):
+                self.toast("Операция выполнена, но карта не обновлена: " + str(result["refresh_error"]), "warn")
+            else:
+                self.toast(success_text, "success")
+        self._refresh_all()
+        return result
+
+    @staticmethod
+    def _remote_row_id(row: dict) -> str:
+        raw = str(row.get("id", ""))
+        marker = ":imported:"
+        if marker in raw:
+            return raw.split(marker, 1)[1]
+        return str(row.get("remote_id") or row.get("code") or raw)
+
+    def _find_remote_connection(self, server_id: str, remote_id: str) -> tuple[dict | None, dict | None]:
+        state = self._load_panel_state(server_id)
+        if state is None:
+            return None, None
+        for item in state.get("connections", []) or []:
+            if isinstance(item, dict) and str(item.get("id")) == remote_id:
+                return item, state
+        self.error("Подключение не найдено", "Возможно, оно уже удалено в WPP. Пересканируйте сервер.")
+        return None, state
+
+    # -- подключения -------------------------------------------------------
+    def _add_connection(self) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        dialog = ConnectionDialog(self)
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() != ConnectionDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        self._run_panel_operation(
+            title="Новое подключение WPP",
+            description="Панель WPP создаст подключение, пересоберёт Xray/Caddy и при необходимости перезапустит службы.",
+            fn=lambda progress: self.core.save_connection(server["id"], progress=progress, **values),
+            success_text="Подключение создано",
+        )
+
+    def _edit_connection(self, row: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        remote_id = self._remote_row_id(row)
+        connection, state = self._find_remote_connection(server["id"], remote_id)
+        if connection is None or state is None:
+            return
+        dialog = ConnectionDialog(self, connection=connection)
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() != ConnectionDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        self._run_panel_operation(
+            title="Настройка подключения WPP",
+            description=f"Изменение «{connection.get('name') or remote_id}». Ключи клиентов, привязанных к подключению, сохраняются; панель пересоберёт конфигурацию.",
+            fn=lambda progress: self.core.save_connection(server["id"], progress=progress, **values),
+            success_text="Подключение изменено",
+        )
+
+    def _toggle_connection(self, row: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        remote_id = self._remote_row_id(row)
+        enabled = bool(row.get("enabled"))
+        self._run_panel_operation(
+            title="Включить подключение" if not enabled else "Выключить подключение",
+            description=f"Подключение «{row.get('name') or remote_id}» будет {'включено' if not enabled else 'выключено'} в панели WPP. Пользователи этого подключения могут потерять доступ.",
+            fn=lambda progress: self.core.toggle_connection(server["id"], remote_id, progress=progress),
+            success_text="Состояние подключения изменено",
+        )
+
+    def _delete_connection(self, row: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        remote_id = self._remote_row_id(row)
+        name = row.get("name") or remote_id
+        if not self.confirm(
+            "Удалить подключение?",
+            f"Подключение «{name}» будет удалено из панели WPP. Связанные с ним профили и подписки могут потерять доступ. Это действие нельзя отменить.",
+            confirm_text="Удалить подключение", tone="danger", icon_name="trash",
+            checkbox_text="Я понимаю, что подключение и связанные с ним ключи перестанут работать.",
+            details="Операция выполняется самой панелью WPP; предварительный резервный архив панель не создаёт.",
+        ):
+            return
+        self._run_panel_operation(
+            title="Удаление подключения WPP",
+            description=f"Удаление «{name}» и пересборка конфигурации панелью WPP.",
+            fn=lambda progress: self.core.delete_connection(server["id"], remote_id, progress=progress),
+            success_text="Подключение удалено",
+        )
+
+    # -- пользователи ------------------------------------------------------
+    def _add_user(self) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        state = self._load_panel_state(server["id"])
+        if state is None:
+            return
+        dialog = DirectAccountDialog(self, connections=state.get("connections", []) or [])
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() != DirectAccountDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        self._run_panel_operation(
+            title="Новый пользователь WPP",
+            description=f"Создание отдельного доступа «{values['name']}» ({values['protocol']}). Панель WPP создаст ключи и применит конфигурацию.",
+            fn=lambda progress: self.core.create_direct_account(server["id"], progress=progress, **values),
+            success_text="Пользователь создан",
+        )
+
+    def _edit_direct_user(self, user: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        name, ok = QInputDialog.getText(self, "Переименовать пользователя", "Новое имя:", text=str(user.get("name", "")))
+        if not ok:
+            return
+        name = (name or "").strip()
+        if not name or len(name) > 80:
+            self.error("Некорректное имя", "Имя должно содержать от 1 до 80 символов.")
+            return
+        self._run_panel_operation(
+            title="Переименование пользователя WPP",
+            description=f"Новое имя: «{name}». Ключи и ссылки пользователя не изменятся.",
+            fn=lambda progress: self.core.rename_direct_account(server["id"], str(user.get("id", "")), name, progress=progress),
+            success_text="Пользователь переименован",
+        )
+
+    def _toggle_direct_user(self, user: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        enable = user.get("status") != "active"
+        self._run_panel_operation(
+            title="Включить пользователя" if enable else "Отключить пользователя",
+            description=f"Доступ «{user.get('name')}» будет {'включён' if enable else 'отключён'} в панели WPP.",
+            fn=lambda progress: self.core.set_direct_account_enabled(server["id"], str(user.get("id", "")), enable, progress=progress),
+            success_text="Доступ пользователя изменён",
+        )
+
+    def _delete_direct_user(self, user: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        if user.get("subscription_id"):
+            self.message("Профиль подписки", "Этот профиль создан подпиской. Управляйте им на вкладке «Подписки».", tone="info", icon_name="link")
+            return
+        if not self.confirm(
+            "Удалить пользователя?",
+            f"Отдельный доступ «{user.get('name')}» будет удалён из панели WPP. Его ключи и ссылки перестанут работать.",
+            confirm_text="Удалить пользователя", tone="danger", icon_name="trash",
+            checkbox_text="Я понимаю, что ключи пользователя будут отозваны.",
+        ):
+            return
+        self._run_panel_operation(
+            title="Удаление пользователя WPP",
+            description=f"Удаление «{user.get('name')}» и отзыв его ключей панелью WPP.",
+            fn=lambda progress: self.core.delete_direct_account(server["id"], str(user.get("id", "")), progress=progress),
+            success_text="Пользователь удалён",
+        )
+
+    # -- подписки ----------------------------------------------------------
+    def _add_subscription(self) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        state = self._load_panel_state(server["id"])
+        if state is None:
+            return
+        dialog = SubscriptionDialog(self, connections=state.get("connections", []) or [])
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() != SubscriptionDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+            values.pop("subscription_id", None)
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        self._run_panel_operation(
+            title="Новая подписка WPP",
+            description=f"Подписка «{values['name']}», устройств: {values['max_devices'] or 'без лимита'}. Панель WPP создаст ссылку и ключи.",
+            fn=lambda progress: self.core.create_subscription(server["id"], progress=progress, **values),
+            success_text="Подписка создана",
+        )
+
+    def _edit_subscription(self, sub: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        state = self._load_panel_state(server["id"])
+        if state is None:
+            return
+        remote_id = str(sub.get("id", ""))
+        payload = next((item for item in state.get("subscriptions", []) or [] if isinstance(item, dict) and str(item.get("id")) == remote_id), None)
+        if payload is None:
+            self.error("Подписка не найдена", "Возможно, она уже удалена в WPP. Пересканируйте сервер.")
+            return
+        dialog = SubscriptionDialog(self, connections=state.get("connections", []) or [], subscription=payload)
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() != SubscriptionDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+            values.pop("subscription_id", None)
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        self._run_panel_operation(
+            title="Настройка подписки WPP",
+            description=f"Изменение «{values['name']}», устройств: {values['max_devices'] or 'без лимита'}. При смене лимита или подключений панель пересоздаст ключи.",
+            fn=lambda progress: self.core.update_subscription(server["id"], subscription_id=remote_id, progress=progress, **values),
+            success_text="Подписка изменена",
+        )
+
+    def _toggle_subscription(self, sub: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        self._run_panel_operation(
+            title="Доступ подписки",
+            description=f"Доступ подписки «{sub.get('name')}» будет {'включён' if not sub.get('enabled') else 'отключён'} в панели WPP.",
+            fn=lambda progress: self.core.subscription_action(server["id"], str(sub.get("id", "")), "toggle", progress=progress),
+            success_text="Состояние подписки изменено",
+        )
+
+    def _rotate_subscription(self, sub: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        if not self.confirm(
+            "Сменить ссылку подписки?",
+            f"Ссылка подписки «{sub.get('name')}» будет заменена, а ключи всех её устройств — отозваны. Клиентам придётся заново импортировать новую ссылку.",
+            confirm_text="Сменить ссылку", tone="danger", icon_name="refresh",
+            checkbox_text="Я понимаю, что прежние ключи устройств перестанут работать.",
+        ):
+            return
+        self._run_panel_operation(
+            title="Ротация ссылки подписки",
+            description=f"Панель WPP заменит ссылку «{sub.get('name')}» и отзовёт ключи всех устройств.",
+            fn=lambda progress: self.core.subscription_action(server["id"], str(sub.get("id", "")), "rotate", progress=progress),
+            success_text="Ссылка подписки заменена",
+        )
+
+    def _delete_subscription(self, sub: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        if not self.confirm(
+            "Удалить подписку?",
+            f"Подписка «{sub.get('name')}» будет удалена из панели WPP, её ссылка и ключи устройств перестанут работать.",
+            confirm_text="Удалить подписку", tone="danger", icon_name="trash",
+            checkbox_text="Я понимаю, что ссылка и ключи подписки будут отозваны.",
+        ):
+            return
+        self._run_panel_operation(
+            title="Удаление подписки WPP",
+            description=f"Удаление подписки «{sub.get('name')}» и её профилей панелью WPP.",
+            fn=lambda progress: self.core.subscription_action(server["id"], str(sub.get("id", "")), "delete", progress=progress),
+            success_text="Подписка удалена",
+        )
+
+    # -- ноды --------------------------------------------------------------
+    def _add_node(self) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        dialog = NodeAddDialog(self)
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() != NodeAddDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        self._run_panel_operation(
+            title="Подключение ноды WPP",
+            description="Панель WPP проверит Node API token, домен и доступность удалённой панели.",
+            fn=lambda progress: self.core.add_node(server["id"], values["connection_token"], progress=progress),
+            success_text="Нода добавлена",
+        )
+
+    def _delete_node(self, node: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        remote_id = self._remote_row_id(node)
+        if not self.confirm(
+            "Удалить ноду?",
+            f"Нода «{node.get('name')}» будет удалена из панели WPP. Если она используется в мосте, панель откажет в удалении.",
+            confirm_text="Удалить ноду", tone="danger", icon_name="trash",
+            checkbox_text="Я понимаю, что подписки перестанут получать профили этой ноды.",
+        ):
+            return
+        self._run_panel_operation(
+            title="Удаление ноды WPP",
+            description=f"Удаление ноды «{node.get('name')}» из панели WPP.",
+            fn=lambda progress: self.core.delete_node(server["id"], remote_id, progress=progress),
+            success_text="Нода удалена",
+        )
+
+    # -- мост/каскад --------------------------------------------------------
+    def _configure_cascade(self) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        state = self._load_panel_state(server["id"])
+        if state is None:
+            return
+        dialog = CascadeDialog(
+            self, connections=state.get("connections", []) or [], nodes=state.get("nodes", []) or [],
+        )
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() != CascadeDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        self._run_panel_operation(
+            title="Настройка моста WPP",
+            description=f"Подключение «{values['connection_name']}»: режим {values['mode']}. Панель WPP применит цепочку серверов и пересоберёт маршрут.",
+            fn=lambda progress: self.core.save_cascade(server["id"], progress=progress, **values),
+            success_text="Мост настроен" if values["mode"] != "direct" else "Мост отключён",
+        )
+
+    # -- ссылки/ключи доступа ----------------------------------------------
+    def _load_panel_links(self, server_id: str) -> dict | None:
+        try:
+            links = self.core.panel_links(server_id)
+        except Exception as exc:  # noqa: BLE001
+            self.error("Не удалось получить ссылки WPP", str(exc))
+            return None
+        return links if isinstance(links, dict) else None
+
+    def _show_subscription_link(self, sub: dict) -> None:
+        server = self.current_server()
+        if not server or not self.ensure_ssh_credentials(server["id"]):
+            return
+        links = self._load_panel_links(server["id"])
+        if links is None:
+            return
+        item = next((x for x in links.get("subscriptions", []) if str(x.get("id")) == str(sub.get("id"))), None)
+        if not item:
+            self.error("Ссылка подписки недоступна", "Панель WPP не вернула ссылку. Возможно, подписка удалена; пересканируйте сервер.")
+            return
+        dialog = AccessLinkDialog(
+            self, title="Ссылка подписки WPP", name=str(sub.get("name", "")), link=str(item.get("url", "")),
+            note="Импортируйте ссылку в клиентское приложение (Happ, v2rayNG, Hiddify и т. п.).",
+        )
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+
+    def _show_direct_link(self, user: dict) -> None:
+        server = self.current_server()
+        if not server or not self.ensure_ssh_credentials(server["id"]):
+            return
+        links = self._load_panel_links(server["id"])
+        if links is None:
+            return
+        item = (links.get("profiles") or {}).get(str(user.get("id", "")))
+        if not item:
+            self.error("Ключ недоступен", "Панель WPP не вернула ссылку для этого пользователя. Возможно, он отключён или удалён; пересканируйте сервер.")
+            return
+        dialog = AccessLinkDialog(
+            self, title="Ключ пользователя WPP", name=str(user.get("name", "")), link=str(item.get("link", "")),
+            note="Для AWG это готовая конфигурация клиента. Скопируйте её в .conf или импортируйте ссылку в клиент.",
+        )
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+
+    # ------------------------------------------------------------------
     # Протоколы
     # ------------------------------------------------------------------
     def _render_protocols(self, server: dict) -> None:
         clear_layout(self.proto_banner_holder)
-        rows = {p["code"]: p for p in self.core.db.protocols(server["id"])}
+        rows = self.core.db.protocols(server["id"])
         ports = {p.get("key"): p for p in server.get("ports", [])}
-        items = list(PROTOCOL_CATALOG)
-        self.proto_table.setRowCount(len(items))
+        editable = self._is_editable(server)
+        self.proto_table.setRowCount(len(rows))
         enabled_total = 0
-        for row, spec in enumerate(items):
-            proto = rows.get(spec["code"])
-            enabled = bool(proto and proto.get("enabled"))
+        if not rows:
+            self.proto_banner_holder.addWidget(Banner(
+                "В панели WPP пока нет подключений. Нажмите «Добавить подключение», чтобы создать VLESS XHTTP, Hysteria2, AmneziaWG или другой протокол.",
+                "info", icon_name="info",
+            ))
+        for row_index, row in enumerate(rows):
+            code = str(row.get("code", ""))
+            spec = PROTOCOLS_BY_CODE.get(code, {})
+            enabled = bool(row.get("enabled"))
             enabled_total += 1 if enabled else 0
-            port = int(proto["port"]) if proto else spec["port"]
-            transport = proto["transport"] if proto else spec["transport"]
+            port = int(row.get("port") or 0)
+            transport = str(row.get("transport") or "tcp")
             port_text = f"{port}/{transport}"
-            if proto and proto.get("source") == "imported":
-                src_badge = Badge("Импортировано", "violet")
-            elif proto:
-                src_badge = Badge("Локальные данные", "neutral")
-            else:
-                src_badge = Badge("Не настроен", "outline")
-            # Протокол
-            self.proto_table.setCellWidget(row, 0, _two_line(spec["name"], spec.get("description", "")))
+            # Название и протокол
+            self.proto_table.setCellWidget(row_index, 0, _two_line(
+                str(row.get("name") or spec.get("name") or code),
+                spec.get("name") or code,
+            ))
             # Состояние
             if enabled:
                 state_badge = Badge("● Включён", "success")
-            elif proto:
-                state_badge = Badge("○ Выключен", "neutral")
             else:
-                state_badge = Badge("Не настроен", "outline")
-            self.proto_table.setCellWidget(row, 1, _cell(state_badge))
-            # Порт
-            self.proto_table.setCellWidget(row, 2, _cell(Badge(port_text, "neutral")))
-            # Наблюдаемое состояние порта
+                state_badge = Badge("○ Выключен", "neutral")
+            self.proto_table.setCellWidget(row_index, 1, _cell(state_badge))
+            self.proto_table.setCellWidget(row_index, 2, _cell(Badge(port_text, "neutral")))
+            # Наблюдаемое состояние порта (только для включённых)
             observed_state = self._observed_port_state(ports, port, transport)
             if not enabled:
                 status_badge = Badge("—", "outline")
@@ -470,14 +954,36 @@ class PanelPage(BasePage):
                 status_badge = Badge("○ Не прослушивается", "warn")
             else:
                 status_badge = Badge("Нет данных", "neutral")
-            self.proto_table.setCellWidget(row, 3, _cell(status_badge))
-            self.proto_table.setCellWidget(row, 4, _cell(src_badge))
-            edit_btn = button("В панели", icon_name="external", variant="secondary")
-            edit_btn.setFixedHeight(32)
-            edit_btn.setStyleSheet("QPushButton { min-height: 30px; max-height: 32px; padding: 0 10px; font-size: 12px; }")
-            edit_btn.clicked.connect(self._open_current_panel)
-            self.proto_table.setCellWidget(row, 5, _cell(edit_btn))
-        self.proto_summary.setText(f"{enabled_total} включено из {len(items)}")
+            self.proto_table.setCellWidget(row_index, 3, _cell(status_badge))
+            source = str(row.get("source") or "")
+            self.proto_table.setCellWidget(row_index, 4, _cell(
+                Badge("WPP", "violet") if source == "imported" else Badge("Локально", "neutral")
+            ))
+            actions = QWidget()
+            lay = QHBoxLayout(actions)
+            lay.setContentsMargins(2, 2, 2, 2)
+            lay.setSpacing(2)
+            if editable:
+                edit_btn = icon_button("edit", "Редактировать подключение")
+                edit_btn.clicked.connect(lambda checked=False, r=row: self._edit_connection(r))
+                toggle_btn = icon_button("power", "Выключить подключение" if enabled else "Включить подключение")
+                toggle_btn.clicked.connect(lambda checked=False, r=row: self._toggle_connection(r))
+                del_btn = icon_button("trash", "Удалить подключение")
+                del_btn.clicked.connect(lambda checked=False, r=row: self._delete_connection(r))
+                lay.addWidget(edit_btn)
+                lay.addWidget(toggle_btn)
+                lay.addWidget(del_btn)
+            else:
+                btn = button("В панели", icon_name="external", variant="secondary")
+                btn.setFixedHeight(32)
+                btn.setStyleSheet("QPushButton { min-height: 30px; max-height: 32px; padding: 0 10px; font-size: 12px; }")
+                btn.clicked.connect(self._open_current_panel)
+                lay.addWidget(btn)
+            self.proto_table.setCellWidget(row_index, 5, actions)
+        if rows:
+            self.proto_summary.setText(f"{enabled_total} включено из {len(rows)}")
+        else:
+            self.proto_summary.setText("Подключений нет")
 
     @staticmethod
     def _observed_port_state(ports: dict, port: int, transport: str) -> str:
@@ -511,32 +1017,57 @@ class PanelPage(BasePage):
         query = self.user_search.text().strip().lower() if hasattr(self, "user_search") else ""
         if query:
             users = [u for u in users if query in u["name"].lower() or query in PROTOCOLS_BY_CODE.get(u["protocol_code"], {}).get("name", "").lower()]
+        editable = self._is_editable(server)
         self.users_summary.setText(f"{len(self.core.db.users(server['id']))} профилей")
         self.users_table.setRowCount(len(users))
         self.users_table.setVisible(bool(users))
         if not users:
             empty = EmptyState(
                 "users", "Пользователей нет" if not query else "Ничего не найдено",
-                "Пользователи создаются в веб-панели WPP. После создания пересканируйте сервер — записи появятся здесь." if not query else "Измените поисковый запрос.",
+                ("Нажмите «Добавить пользователя», чтобы создать отдельный доступ WPP." if editable
+                 else "Пользователи создаются в панели WPP; для управления переключите режим на «Управлять как есть».")
+                if not query else "Измените поисковый запрос.",
             )
             self.users_empty_holder.addWidget(empty)
             return
         for row, user in enumerate(users):
             spec = PROTOCOLS_BY_CODE.get(user["protocol_code"], {})
-            # имя
-            self.users_table.setCellWidget(row, 0, _two_line(user["name"], "импортирован из панели" if user["source"] == "imported" else "локальная запись"))
-            # протокол
+            is_subscription = bool(user.get("subscription_id"))
+            self.users_table.setCellWidget(row, 0, _two_line(
+                user["name"], "профиль подписки" if is_subscription else "отдельный ключ",
+            ))
             self.users_table.setCellWidget(row, 1, _cell(label(spec.get("name", user["protocol_code"]), "body")))
-            # лимит
             limit = float(user.get("traffic_limit_gb") or 0)
             self.users_table.setCellWidget(row, 2, _cell(label("Без лимита" if limit <= 0 else f"{limit:g} ГБ", "body")))
-            # трафик
             used = float(user.get("traffic_used_gb") or 0)
             self.users_table.setCellWidget(row, 3, _cell(label(format_traffic(used), "body")))
-            # статус
-            self.users_table.setCellWidget(row, 4, _cell(Badge("● Активен", "success") if user.get("status") == "active" else Badge("○ Отключён", "neutral")))
-            # источник
-            self.users_table.setCellWidget(row, 5, _cell(Badge("Импортировано", "violet") if user["source"] == "imported" else Badge("Локальные данные", "neutral")))
+            self.users_table.setCellWidget(row, 4, _cell(
+                Badge("● Активен", "success") if user.get("status") == "active" else Badge("○ Отключён", "neutral")
+            ))
+            self.users_table.setCellWidget(row, 5, _cell(
+                Badge("WPP", "violet") if user.get("source") == "imported" else Badge("Локально", "neutral")
+            ))
+            actions = QWidget()
+            lay = QHBoxLayout(actions)
+            lay.setContentsMargins(2, 2, 2, 2)
+            lay.setSpacing(2)
+            if is_subscription:
+                lay.addWidget(label("Через подписку", "small"))
+            else:
+                link_btn = icon_button("qr", "Показать ключ/ссылку")
+                link_btn.clicked.connect(lambda checked=False, u=user: self._show_direct_link(u))
+                lay.addWidget(link_btn)
+                if editable:
+                    edit_btn = icon_button("edit", "Переименовать пользователя")
+                    edit_btn.clicked.connect(lambda checked=False, u=user: self._edit_direct_user(u))
+                    toggle_btn = icon_button("power", "Отключить пользователя" if user.get("status") == "active" else "Включить пользователя")
+                    toggle_btn.clicked.connect(lambda checked=False, u=user: self._toggle_direct_user(u))
+                    del_btn = icon_button("trash", "Удалить пользователя")
+                    del_btn.clicked.connect(lambda checked=False, u=user: self._delete_direct_user(u))
+                    lay.addWidget(edit_btn)
+                    lay.addWidget(toggle_btn)
+                    lay.addWidget(del_btn)
+            self.users_table.setCellWidget(row, 6, actions)
 
     # ------------------------------------------------------------------
     # Подписки
@@ -545,26 +1076,57 @@ class PanelPage(BasePage):
         clear_layout(self.subs_banner_holder)
         clear_layout(self.subs_empty_holder)
         subs = self.core.db.subscriptions(server["id"])
+        editable = self._is_editable(server)
         self.subs_summary.setText(f"{len(subs)} подписок · {sum(1 for s in subs if s.get('enabled'))} включено")
         self.subs_table.setVisible(bool(subs))
         self.subs_table.setRowCount(len(subs))
         if not subs:
             empty = EmptyState(
                 "link", "Подписок нет",
-                "Создайте подписку в веб-панели WPP и пересканируйте сервер — здесь появится её состояние.",
+                ("Нажмите «Добавить подписку», чтобы создать её через панель WPP." if editable
+                 else "Подписки создаются в панели WPP; для управления переключите режим на «Управлять как есть»."),
             )
             self.subs_empty_holder.addWidget(empty)
             return
         for row, sub in enumerate(subs):
             protocols = json.loads(sub.get("protocols_json") or "[]")
             names = ", ".join(PROTOCOLS_BY_CODE.get(c, {}).get("name", c) for c in protocols)
-            self.subs_table.setCellWidget(row, 0, _two_line(sub["name"], "подписка с HWID-лимитом" if sub.get("max_devices") else "общий ключ без привязки"))
+            self.subs_table.setCellWidget(row, 0, _two_line(
+                sub["name"], "подписка с HWID-лимитом" if sub.get("max_devices") else "общий ключ без привязки",
+            ))
             self.subs_table.setCellWidget(row, 1, _cell(label(names or "—", "body")))
             devices = f"{sub.get('device_count', 0)} / {sub.get('max_devices', 0)}" if sub.get("max_devices") else "без лимита"
             self.subs_table.setCellWidget(row, 2, _cell(label(devices, "body")))
             self.subs_table.setCellWidget(row, 3, _cell(label(format_traffic(sub.get("traffic_used_gb", 0)), "body")))
-            self.subs_table.setCellWidget(row, 4, _cell(Badge("● Включена", "success") if sub.get("enabled") else Badge("○ Выключена", "neutral")))
-            self.subs_table.setCellWidget(row, 5, _cell(Badge("Импортировано", "violet") if sub.get("source") == "imported" else Badge("Локальные данные", "neutral")))
+            self.subs_table.setCellWidget(row, 4, _cell(
+                Badge("● Включена", "success") if sub.get("enabled") else Badge("○ Выключена", "neutral")
+            ))
+            self.subs_table.setCellWidget(row, 5, _cell(
+                Badge("WPP", "violet") if sub.get("source") == "imported" else Badge("Локально", "neutral")
+            ))
+            actions = QWidget()
+            lay = QHBoxLayout(actions)
+            lay.setContentsMargins(2, 2, 2, 2)
+            lay.setSpacing(2)
+            link_btn = icon_button("qr", "Показать ссылку подписки")
+            link_btn.clicked.connect(lambda checked=False, s=sub: self._show_subscription_link(s))
+            lay.addWidget(link_btn)
+            if editable:
+                edit_btn = icon_button("edit", "Редактировать подписку")
+                edit_btn.clicked.connect(lambda checked=False, s=sub: self._edit_subscription(s))
+                toggle_btn = icon_button("power", "Отключить подписку" if sub.get("enabled") else "Включить подписку")
+                toggle_btn.clicked.connect(lambda checked=False, s=sub: self._toggle_subscription(s))
+                rotate_btn = icon_button("refresh", "Сменить ссылку подписки и отозвать ключи")
+                rotate_btn.clicked.connect(lambda checked=False, s=sub: self._rotate_subscription(s))
+                del_btn = icon_button("trash", "Удалить подписку")
+                del_btn.clicked.connect(lambda checked=False, s=sub: self._delete_subscription(s))
+                lay.addWidget(edit_btn)
+                lay.addWidget(toggle_btn)
+                lay.addWidget(rotate_btn)
+                lay.addWidget(del_btn)
+            else:
+                lay.addWidget(label("Только мониторинг", "small"))
+            self.subs_table.setCellWidget(row, 6, actions)
 
     # ------------------------------------------------------------------
     # Ноды
@@ -573,11 +1135,13 @@ class PanelPage(BasePage):
         clear_layout(self.nodes_banner_holder)
         clear_layout(self.nodes_layout)
         nodes = self.core.db.nodes(server["id"])
+        editable = self._is_editable(server)
         self.nodes_summary.setText(f"{len(nodes)} нод · {sum(1 for n in nodes if n.get('status') == 'connected')} подключено")
         if not nodes:
             empty = EmptyState(
                 "server", "Нод нет",
-                "Ноды настраиваются в веб-панели WPP. После настройки пересканируйте сервер — ноды появятся здесь.",
+                ("Нажмите «Добавить ноду» и вставьте Node API token другой панели WPP." if editable
+                 else "Ноды настраиваются в панели WPP; для управления переключите режим на «Управлять как есть»."),
             )
             self.nodes_layout.addWidget(empty)
             self.nodes_layout.addStretch(1)
@@ -601,11 +1165,15 @@ class PanelPage(BasePage):
             else:
                 top.addWidget(Badge(str(node["status"]), "neutral"))
             if node.get("source") == "imported":
-                top.addWidget(Badge("Импортирована", "violet"))
+                top.addWidget(Badge("WPP", "violet"))
             top.addStretch(1)
             col.addLayout(top)
             col.addWidget(label(f"{node.get('domain') or 'домен не указан'} · роль: {node.get('role', 'output')}", "muted"))
             cl.addLayout(col, 1)
+            if editable:
+                del_btn = icon_button("trash", "Удалить ноду")
+                del_btn.clicked.connect(lambda checked=False, n=node: self._delete_node(n))
+                cl.addWidget(del_btn, 0, Qt.AlignmentFlag.AlignTop)
             self.nodes_layout.addWidget(card)
         self.nodes_layout.addStretch(1)
 
@@ -622,7 +1190,8 @@ class PanelPage(BasePage):
         if not rows:
             empty = EmptyState(
                 "route", "Каскадов нет",
-                "SSH-мост настраивается в веб-панели WPP. После настройки пересканируйте сервер — каскады появятся здесь.",
+                "Нажмите «Настроить мост», выберите подключение VLESS/Hysteria2 и цепочку нод. "
+                "После сохранения панель WPP применит маршрут.",
             )
             self.cascade_empty_holder.addWidget(empty)
             return

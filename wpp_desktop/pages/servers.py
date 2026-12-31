@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..dialogs import OperationDialog
+from ..dialogs import EditServerDialog, OperationDialog
 from ..icons import icon
 from ..security import safe_filename
 from ..servermap import ServerMapDialog, _open_panel
@@ -91,7 +91,7 @@ class ServersPage(BasePage):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.setShowGrid(False)
-        widths = {1: 150, 2: 118, 3: 112, 4: 152, 5: 142, 6: 92}
+        widths = {1: 150, 2: 118, 3: 112, 4: 152, 5: 142, 6: 130}
         for col, width in widths.items():
             self.table.setColumnWidth(col, width)
         self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
@@ -291,6 +291,9 @@ class ServersPage(BasePage):
         al = QHBoxLayout(actions)
         al.setContentsMargins(2, 2, 2, 2)
         al.setSpacing(2)
+        edit_btn = icon_button("edit", "Редактировать VPS")
+        edit_btn.clicked.connect(lambda checked=False, s=sid: self._edit_server(s))
+        al.addWidget(edit_btn)
         scan_btn = icon_button("refresh", "Пересканировать сервер")
         scan_btn.setEnabled(bool(server.get("linked")))
         scan_btn.clicked.connect(lambda checked=False, s=sid: self._scan_server(s))
@@ -330,6 +333,7 @@ class ServersPage(BasePage):
 
         if installed:
             add("external", "Открыть панель", lambda: _open_panel(self, self.ctx, self.core.server(server_id) or server))
+        add("edit", "Редактировать VPS…", lambda: self._edit_server(server_id))
         add("refresh", "Пересканировать", lambda: self._scan_server(server_id), enabled=linked)
         add("layers", "Карта сервера", lambda: self._open_map(server_id), enabled=bool(server.get("snapshot")))
         if installed and linked:
@@ -395,6 +399,27 @@ class ServersPage(BasePage):
                 finally:
                     if map_dialog in self._dialogs:
                         self._dialogs.remove(map_dialog)
+
+    def _edit_server(self, server_id: str) -> None:
+        server = self.core.server(server_id)
+        if not server:
+            return
+        dialog = EditServerDialog(self, server=server)
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() != EditServerDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        try:
+            self.core.update_server_record(server_id, **values)
+        except Exception as exc:  # noqa: BLE001
+            self.error("Не удалось сохранить VPS", str(exc))
+            return
+        self.toast("Запись VPS обновлена", "success")
+        self.on_show()
 
     def _open_map(self, server_id: str) -> None:
         server = self.core.server(server_id)
