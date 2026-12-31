@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QMessageBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QWidget
 
 from ..dialogs import ConfirmDialog, CredentialsDialog, MessageDialog, OperationDialog
 from ..servermap import _open_panel
-from ..widgets import label
 
 
 class BasePage(QWidget):
@@ -76,8 +74,6 @@ class BasePage(QWidget):
         if not server:
             self.error("Сервер не найден", "Запись могла быть удалена.")
             return False
-        if server.get("demo"):
-            return True
         needs = False
         if server.get("auth_type") == "key":
             import os
@@ -128,4 +124,3 @@ class BasePage(QWidget):
         finally:
             if dialog in self._dialogs:
                 self._dialogs.remove(dialog)
-

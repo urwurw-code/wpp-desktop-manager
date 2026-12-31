@@ -7,12 +7,11 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QTableWidget, QVBoxLayout, QWidget,
+    QComboBox, QFileDialog, QHBoxLayout, QTableWidget, QVBoxLayout, QWidget,
 )
 
 from ..config import update_command, update_workaround_command, version_key
-from ..dialogs import ConfirmDialog, MessageDialog, OperationDialog
-from ..theme import palette
+from ..dialogs import OperationDialog
 from ..widgets import (
     Badge, Banner, Card, EmptyState, IconTile, PageHeader, button, clear_layout, format_date_short,
     format_datetime_full, format_bytes_human, icon_button, label, setup_table,

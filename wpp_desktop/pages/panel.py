@@ -1,4 +1,10 @@
-"""Экран «Панель»: протоколы, пользователи, подписки, ноды, каскад, домен, порты."""
+"""Экран «Панель»: инвентаризация установленной панели WPP.
+
+Страница только для чтения. WPP не предоставляет полного публичного API для
+управления протоколами, пользователями, подписками, нодами и каскадами,
+поэтому все изменения выполняются в веб-панели WPP. Приложение показывает
+последний снимок, полученный по SSH, и открывает панель в браузере.
+"""
 
 from __future__ import annotations
 
@@ -6,20 +12,15 @@ import json
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QScrollArea,
-    QSizePolicy, QTableWidget, QTabWidget, QVBoxLayout, QWidget,
+    QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QTableWidget,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..config import FIREWALL_PROVIDER_NOTE, PORT_SPECS, PROTOCOL_CATALOG, PROTOCOLS_BY_CODE
-from ..dialogs import (
-    AddNodeDialog, CascadeDialog, ConfirmDialog, DomainDialog, LinkDialog, MessageDialog,
-    NodeRestoreDialog, ProtocolDialog, SubscriptionDialog, UserDialog,
-)
-from ..security import safe_filename
-from ..servermap import ServerMapDialog, _open_panel
+from ..servermap import _open_panel
 from ..theme import palette
 from ..widgets import (
-    Badge, Banner, Card, EmptyState, IconTile, PageHeader, ToggleSwitch, button, clear_layout,
+    Badge, Banner, Card, EmptyState, IconTile, PageHeader, button, clear_layout,
     format_traffic, icon_button, label, setup_table,
 )
 from .base import BasePage
@@ -50,15 +51,6 @@ def _two_line(top: QWidget | str, bottom: str = "", *, bottom_tone: str = "small
     return holder
 
 
-def _table_card(title: str = "", subtitle: str = "") -> tuple[Card, QVBoxLayout]:
-    card = Card(margins=(16, 12, 16, 10), spacing=8)
-    if title:
-        card.body.addWidget(label(title, "h3"))
-    if subtitle:
-        card.body.addWidget(label(subtitle, "small", wrap=True))
-    return card, card.body
-
-
 class PanelPage(BasePage):
     def __init__(self, ctx, parent: QWidget | None = None):
         super().__init__(ctx, parent)
@@ -76,8 +68,9 @@ class PanelPage(BasePage):
         root.setSpacing(12)
         header = PageHeader(
             "Панель WPP",
-            "Протоколы, пользователи, подписки, ноды, каскады, домен и порты установленной панели.",
-            eyebrow="WPP CONTROL",
+            "Инвентаризация установленной панели по данным последнего сканирования. "
+            "Изменения протоколов, пользователей, подписок, нод и каскадов выполняются в веб-панели WPP.",
+            eyebrow="WPP INVENTORY",
         )
         self.server_combo = QComboBox()
         self.server_combo.setMinimumWidth(280)
@@ -143,15 +136,15 @@ class PanelPage(BasePage):
         self.proto_summary = label("", "small")
         head.addWidget(self.proto_summary)
         head.addStretch(1)
-        self.proto_hint = label("", "small")
+        self.proto_hint = label("Только просмотр · изменения в веб-панели", "small")
         head.addWidget(self.proto_hint)
         lay.addLayout(head)
         self.proto_banner_holder = QVBoxLayout()
         lay.addLayout(self.proto_banner_holder)
         card = Card(margins=(6, 4, 6, 6), spacing=0)
         self.proto_table = QTableWidget()
-        setup_table(self.proto_table, ["Протокол", "Включён", "Порт", "Статус", "Источник", ""], stretch_col=0, row_height=54)
-        for col, w in ((1, 86), (2, 112), (3, 132), (4, 138), (5, 130)):
+        setup_table(self.proto_table, ["Протокол", "Состояние", "Порт", "На сервере", "Источник", ""], stretch_col=0, row_height=54)
+        for col, w in ((1, 122), (2, 104), (3, 150), (4, 138), (5, 130)):
             self.proto_table.setColumnWidth(col, w)
         self.proto_table.setMinimumHeight(300)
         card.body.addWidget(self.proto_table)
@@ -173,16 +166,14 @@ class PanelPage(BasePage):
         self.user_search.setFixedWidth(240)
         self.user_search.textChanged.connect(self._render_users)
         head.addWidget(self.user_search)
-        self.add_user_button = button("Создать пользователя", icon_name="plus", variant="primary")
-        self.add_user_button.clicked.connect(self._create_user)
-        head.addWidget(self.add_user_button)
         lay.addLayout(head)
+        lay.addWidget(label("Создание, изменение и выдача ключей — в веб-панели WPP. Ссылки и секреты в приложение не импортируются.", "small", wrap=True))
         self.users_banner_holder = QVBoxLayout()
         lay.addLayout(self.users_banner_holder)
         card = Card(margins=(6, 4, 6, 6), spacing=0)
         self.users_table = QTableWidget()
-        setup_table(self.users_table, ["Пользователь", "Протокол", "Лимит", "Трафик", "Статус", "Источник", ""], stretch_col=0, row_height=58)
-        for col, w in ((1, 148), (2, 104), (3, 96), (4, 110), (5, 138), (6, 128)):
+        setup_table(self.users_table, ["Пользователь", "Протокол", "Лимит", "Трафик", "Статус", "Источник"], stretch_col=0, row_height=58)
+        for col, w in ((1, 148), (2, 104), (3, 96), (4, 110), (5, 138)):
             self.users_table.setColumnWidth(col, w)
         self.users_table.setMinimumHeight(280)
         card.body.addWidget(self.users_table)
@@ -201,16 +192,14 @@ class PanelPage(BasePage):
         self.subs_summary = label("", "small")
         head.addWidget(self.subs_summary)
         head.addStretch(1)
-        self.add_sub_button = button("Создать подписку", icon_name="plus", variant="primary")
-        self.add_sub_button.clicked.connect(self._create_subscription)
-        head.addWidget(self.add_sub_button)
         lay.addLayout(head)
+        lay.addWidget(label("Подписки создаются и изменяются в веб-панели WPP. Здесь показано состояние из последнего сканирования.", "small", wrap=True))
         self.subs_banner_holder = QVBoxLayout()
         lay.addLayout(self.subs_banner_holder)
         card = Card(margins=(6, 4, 6, 6), spacing=0)
         self.subs_table = QTableWidget()
-        setup_table(self.subs_table, ["Подписка", "Протоколы", "Устройства", "Трафик", "Включена", "Источник", ""], stretch_col=0, row_height=58)
-        for col, w in ((1, 160), (2, 96), (3, 100), (4, 92), (5, 132), (6, 128)):
+        setup_table(self.subs_table, ["Подписка", "Протоколы", "Устройства", "Трафик", "Состояние", "Источник"], stretch_col=0, row_height=58)
+        for col, w in ((1, 160), (2, 96), (3, 100), (4, 110), (5, 132)):
             self.subs_table.setColumnWidth(col, w)
         self.subs_table.setMinimumHeight(280)
         card.body.addWidget(self.subs_table)
@@ -229,12 +218,9 @@ class PanelPage(BasePage):
         self.nodes_summary = label("", "small")
         head.addWidget(self.nodes_summary)
         head.addStretch(1)
-        self.add_node_button = button("Добавить ноду", icon_name="plus", variant="secondary")
-        self.add_node_button.clicked.connect(self._add_node)
-        head.addWidget(self.add_node_button)
         lay.addLayout(head)
         lay.addWidget(Banner(
-            "Нода — это другой VPS с установленной WPP и доменом. Если ноду переустановили на новом домене, обновите Node API token, не удаляя запись: имя и привязки каскадов сохранятся.",
+            "Нода — это другой VPS с установленной WPP и доменом. Ноды добавляются, привязываются и обслуживаются в веб-панели WPP.",
             "info", icon_name="info",
         ))
         self.nodes_banner_holder = QVBoxLayout()
@@ -260,16 +246,13 @@ class PanelPage(BasePage):
         self.cascade_summary = label("", "small")
         head.addWidget(self.cascade_summary)
         head.addStretch(1)
-        self.add_cascade_button = button("Настроить каскад", icon_name="plus", variant="primary")
-        self.add_cascade_button.clicked.connect(self._create_cascade)
-        head.addWidget(self.add_cascade_button)
         lay.addLayout(head)
         self.cascade_banner_holder = QVBoxLayout()
         lay.addLayout(self.cascade_banner_holder)
         card = Card(margins=(6, 4, 6, 6), spacing=0)
         self.cascade_table = QTableWidget()
-        setup_table(self.cascade_table, ["Каскад", "Протокол", "Вход → выход", "Статус", "Последняя проверка", ""], stretch_col=0, row_height=60)
-        for col, w in ((1, 128), (2, 220), (3, 148), (4, 130), (5, 182)):
+        setup_table(self.cascade_table, ["Каскад", "Протокол", "Вход → выход", "Статус", "Последняя проверка"], stretch_col=0, row_height=60)
+        for col, w in ((1, 128), (2, 220), (3, 148), (4, 170)):
             self.cascade_table.setColumnWidth(col, w)
         self.cascade_table.setMinimumHeight(260)
         card.body.addWidget(self.cascade_table)
@@ -292,7 +275,7 @@ class PanelPage(BasePage):
             "Создайте A-запись домена и укажите в ней публичный IPv4 вашего VPS. Дождитесь обновления DNS.",
             "В DNS-провайдере включите режим «Только DNS»: Cloudflare — Proxy status → DNS only (серая тучка). Проксирование CDN для домена панели не подходит.",
             "Откройте веб-панель WPP → «Настройки → Домен панели» и подключите домен. Панель перевыпустит сертификат и покажет новый HTTPS-адрес.",
-            "Если установка была по IP, после привязки домена обновите адрес панели в приложении пересканированием или вручную здесь.",
+            "Если установка была по IP, после привязки домена пересканируйте сервер на экране «Серверы» — адрес панели в приложении обновится.",
         ), start=1):
             row = QHBoxLayout()
             row.setSpacing(10)
@@ -336,41 +319,14 @@ class PanelPage(BasePage):
             return None
         return self.core.server(self.current_server_id)
 
-    def _editable(self, server: dict | None) -> bool:
-        return bool(server and server.get("demo") and server.get("linked") and server.get("management_mode") != "readonly")
-
-    def _guard_edit(self, action: str = "Изменение данных") -> bool:
-        server = self.current_server()
-        if not server:
-            return False
-        if server.get("management_mode") == "readonly":
-            self.message(
-                "Режим «Только мониторинг»",
-                f"{action} запрещено, пока сервер находится в режиме только мониторинга. Переключите режим на «Управлять как есть» на экране «Серверы» или в карте сервера.",
-                tone="warn", icon_name="eye",
-            )
-            return False
-        if not server.get("demo"):
-            choice = self.message(
-                "Изменения на реальном VPS",
-                f"{action} протоколов, пользователей, подписок, нод и каскадов на реальном VPS выполняется в веб-панели WPP: у неё нет полного публичного API. "
-                "Приложение не изменяет конфигурацию в обход панели. Открыть веб-панель?",
-                tone="info", icon_name="external", primary_text="Понятно", secondary_text="Открыть панель",
-            )
-            if choice == 1:
-                _open_panel(self, self.ctx, server)
-            return False
-        return True
-
     def on_show(self) -> None:
         servers = self._installed_servers()
         self._populating = True
         self.server_combo.blockSignals(True)
         self.server_combo.clear()
         for server in servers:
-            suffix = " · DEMO" if server.get("demo") else ""
             version = server.get("wpp_version") or "без версии"
-            self.server_combo.addItem(f"{server['name']} · {version}{suffix}", server["id"])
+            self.server_combo.addItem(f"{server['name']} · {version}", server["id"])
         # сохранить текущий выбор
         index = self.server_combo.findData(self.current_server_id)
         if index < 0:
@@ -440,18 +396,12 @@ class PanelPage(BasePage):
             b.actions.addWidget(sync)
             self.banner_holder.addWidget(b)
         if server.get("management_mode") == "readonly":
-            self.banner_holder.addWidget(Banner("Режим «Только мониторинг»: просмотр и диагностика доступны, изменения запрещены.", "info", icon_name="eye"))
-        if not server.get("demo"):
-            self.banner_holder.addWidget(Banner(
-                "Реальный VPS: протоколы, пользователи, подписки, ноды и каскады изменяются в веб-панели WPP — полного публичного API у неё нет. "
-                "Приложение безопасно выполняет установку, обновление, бэкап и удаление, а данные панели импортирует по SSH.",
-                "info", icon_name="info",
-            ))
-        elif self._editable(server):
-            self.banner_holder.addWidget(Banner(
-                "Демо-стенд: изменения протоколов, пользователей и подписок применяются к локальной базе и не требуют сети. Ссылки и QR-коды синтетические.",
-                "violet", icon_name="sparkles",
-            ))
+            self.banner_holder.addWidget(Banner("Режим «Только мониторинг»: разрешены только просмотр, сканирование и диагностика.", "info", icon_name="eye"))
+        self.banner_holder.addWidget(Banner(
+            "Приложение не изменяет протоколы, пользователей, подписки, ноды и каскады на VPS: у WPP нет полного публичного API. "
+            "Эти действия выполняются в веб-панели WPP, а приложение безопасно делает установку, обновление, бэкап, удаление и импорт данных по SSH.",
+            "info", icon_name="info",
+        ))
 
     def _sync_drift(self) -> None:
         try:
@@ -481,7 +431,7 @@ class PanelPage(BasePage):
     def _render_protocols(self, server: dict) -> None:
         clear_layout(self.proto_banner_holder)
         rows = {p["code"]: p for p in self.core.db.protocols(server["id"])}
-        editable = self._editable(server)
+        ports = {p.get("key"): p for p in server.get("ports", [])}
         items = list(PROTOCOL_CATALOG)
         self.proto_table.setRowCount(len(items))
         enabled_total = 0
@@ -495,81 +445,57 @@ class PanelPage(BasePage):
             if proto and proto.get("source") == "imported":
                 src_badge = Badge("Импортировано", "violet")
             elif proto:
-                src_badge = Badge("Настроен в GUI", "neutral")
+                src_badge = Badge("Локальные данные", "neutral")
             else:
                 src_badge = Badge("Не настроен", "outline")
             # Протокол
             self.proto_table.setCellWidget(row, 0, _two_line(spec["name"], spec.get("description", "")))
-            # Toggle
-            toggle = ToggleSwitch(checked=enabled)
-            toggle.setEnabled(editable)
-            if not editable:
-                toggle.setToolTip("Изменение протокола на реальном VPS или в read-only режиме недоступно")
-            toggle.toggled.connect(lambda checked, code=spec["code"], p=proto: self._toggle_protocol(code, checked, p))
-            self.proto_table.setCellWidget(row, 1, _cell(toggle))
+            # Состояние
+            if enabled:
+                state_badge = Badge("● Включён", "success")
+            elif proto:
+                state_badge = Badge("○ Выключен", "neutral")
+            else:
+                state_badge = Badge("Не настроен", "outline")
+            self.proto_table.setCellWidget(row, 1, _cell(state_badge))
             # Порт
             self.proto_table.setCellWidget(row, 2, _cell(Badge(port_text, "neutral")))
-            # Статус
-            if enabled:
-                status_badge = Badge("● Работает", "success")
-            elif proto:
-                status_badge = Badge("○ Выключен", "neutral")
+            # Наблюдаемое состояние порта
+            observed_state = self._observed_port_state(ports, port, transport)
+            if not enabled:
+                status_badge = Badge("—", "outline")
+            elif observed_state == "open":
+                status_badge = Badge("● Прослушивается", "success")
+            elif observed_state == "closed":
+                status_badge = Badge("○ Не прослушивается", "warn")
             else:
-                status_badge = Badge("Не настроен", "outline")
+                status_badge = Badge("Нет данных", "neutral")
             self.proto_table.setCellWidget(row, 3, _cell(status_badge))
             self.proto_table.setCellWidget(row, 4, _cell(src_badge))
-            if editable:
-                edit_btn = button("Настроить", icon_name="sliders", variant="secondary")
-                edit_btn.setFixedHeight(32)
-                edit_btn.setStyleSheet("QPushButton { min-height: 30px; max-height: 32px; padding: 0 10px; font-size: 12px; }")
-                edit_btn.clicked.connect(lambda checked=False, code=spec["code"], p=proto: self._configure_protocol_dialog(code, p))
-            else:
-                edit_btn = button("В веб-панели", icon_name="external", variant="secondary")
-                edit_btn.setFixedHeight(32)
-                edit_btn.setStyleSheet("QPushButton { min-height: 30px; max-height: 32px; padding: 0 10px; font-size: 12px; }")
-                edit_btn.clicked.connect(self._open_current_panel)
+            edit_btn = button("В панели", icon_name="external", variant="secondary")
+            edit_btn.setFixedHeight(32)
+            edit_btn.setStyleSheet("QPushButton { min-height: 30px; max-height: 32px; padding: 0 10px; font-size: 12px; }")
+            edit_btn.clicked.connect(self._open_current_panel)
             self.proto_table.setCellWidget(row, 5, _cell(edit_btn))
-        self.proto_summary.setText(f"{enabled_total} активно из {len(items)}")
-        self.proto_hint.setText("Демо-стенд" if server.get("demo") else "Только просмотр · изменения в веб-панели")
+        self.proto_summary.setText(f"{enabled_total} включено из {len(items)}")
 
-    def _toggle_protocol(self, code: str, checked: bool, proto: dict | None) -> None:
-        server = self.current_server()
-        if not server or not self._editable(server):
-            self._refresh_all()
-            return
-        try:
-            self.core.configure_protocol(
-                server["id"], code, enabled=checked,
-                port=int(proto["port"]) if proto else None,
-                transport=proto.get("transport") if proto else None,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось изменить протокол", str(exc))
-        self._refresh_all()
-
-    def _configure_protocol_dialog(self, code: str, proto: dict | None) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Настройка протоколов"):
-            return
-        spec = PROTOCOLS_BY_CODE[code]
-        dialog = ProtocolDialog(self, spec=spec, payload={
-            "enabled": bool(proto.get("enabled")) if proto else False,
-            "port": proto["port"] if proto else spec["port"],
-            "transport": proto["transport"] if proto else spec["transport"],
-        })
-        self._dialogs.append(dialog)
-        try:
-            if dialog.exec() != ProtocolDialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-        try:
-            self.core.configure_protocol(server["id"], code, enabled=values["enabled"], port=values["port"], transport=values["transport"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось настроить протокол", str(exc))
-        self._refresh_all()
+    @staticmethod
+    def _observed_port_state(ports: dict, port: int, transport: str) -> str:
+        """Ищет наблюдаемое состояние порта, учитывая диапазоны (AWG 52000–52999)."""
+        exact = ports.get(f"{port}/{transport}")
+        if exact:
+            return str(exact.get("state", ""))
+        for spec in PORT_SPECS:
+            if spec.get("proto") != transport or "–" not in str(spec.get("key", "")):
+                continue
+            try:
+                start, end = (int(part) for part in str(spec["key"]).split("/", 1)[0].split("–", 1))
+            except (TypeError, ValueError):
+                continue
+            if start <= port <= end:
+                observed = ports.get(spec["key"]) or {}
+                return str(observed.get("state", ""))
+        return ""
 
     # ------------------------------------------------------------------
     # Пользователи
@@ -585,27 +511,20 @@ class PanelPage(BasePage):
         query = self.user_search.text().strip().lower() if hasattr(self, "user_search") else ""
         if query:
             users = [u for u in users if query in u["name"].lower() or query in PROTOCOLS_BY_CODE.get(u["protocol_code"], {}).get("name", "").lower()]
-        editable = self._editable(server)
-        self.add_user_button.setEnabled(True)
-        self.add_user_button.setText("Создать пользователя" if editable else "Создать в веб-панели")
         self.users_summary.setText(f"{len(self.core.db.users(server['id']))} профилей")
         self.users_table.setRowCount(len(users))
         self.users_table.setVisible(bool(users))
         if not users:
             empty = EmptyState(
-                "users", "Пользователей пока нет" if not query else "Ничего не найдено",
-                "Создайте первого пользователя: приложение сгенерирует ссылку, QR-код и .conf для выбранного протокола." if not query else "Измените поисковый запрос.",
+                "users", "Пользователей нет" if not query else "Ничего не найдено",
+                "Пользователи создаются в веб-панели WPP. После создания пересканируйте сервер — записи появятся здесь." if not query else "Измените поисковый запрос.",
             )
-            if not query:
-                act = button("Создать пользователя", icon_name="plus", variant="primary")
-                act.clicked.connect(self._create_user)
-                empty.layout().addWidget(act, 0, Qt.AlignmentFlag.AlignCenter)
             self.users_empty_holder.addWidget(empty)
             return
         for row, user in enumerate(users):
             spec = PROTOCOLS_BY_CODE.get(user["protocol_code"], {})
             # имя
-            self.users_table.setCellWidget(row, 0, _two_line(user["name"], "импортирован из панели" if user["source"] == "imported" else "создан в приложении"))
+            self.users_table.setCellWidget(row, 0, _two_line(user["name"], "импортирован из панели" if user["source"] == "imported" else "локальная запись"))
             # протокол
             self.users_table.setCellWidget(row, 1, _cell(label(spec.get("name", user["protocol_code"]), "body")))
             # лимит
@@ -617,137 +536,7 @@ class PanelPage(BasePage):
             # статус
             self.users_table.setCellWidget(row, 4, _cell(Badge("● Активен", "success") if user.get("status") == "active" else Badge("○ Отключён", "neutral")))
             # источник
-            self.users_table.setCellWidget(row, 5, _cell(Badge("Импортировано", "violet") if user["source"] == "imported" else Badge("Создан в GUI", "neutral")))
-            # действия
-            actions = QWidget()
-            al = QHBoxLayout(actions)
-            al.setContentsMargins(2, 2, 2, 2)
-            al.setSpacing(2)
-            link_btn = icon_button("qr", "Показать ссылку, QR и .conf")
-            link_btn.clicked.connect(lambda checked=False, u=user: self._show_user_link(u))
-            edit_btn = icon_button("edit", "Редактировать пользователя")
-            edit_btn.clicked.connect(lambda checked=False, u=user: self._edit_user(u))
-            del_btn = icon_button("trash", "Удалить пользователя")
-            del_btn.clicked.connect(lambda checked=False, u=user: self._delete_user(u))
-            al.addWidget(link_btn)
-            al.addWidget(edit_btn)
-            al.addWidget(del_btn)
-            self.users_table.setCellWidget(row, 6, actions)
-
-    def _show_user_link(self, user: dict) -> None:
-        server = self.current_server()
-        if not server:
-            return
-        if not user.get("link") and not user.get("conf"):
-            choice = self.message(
-                "Ключи не импортированы", "Ссылки и секретные ключи подключений не импортируются из соображений безопасности. "
-                "Откройте веб-панель WPP, чтобы скопировать ссылку, QR или .conf этого пользователя.", tone="info",
-                icon_name="external", secondary_text="Открыть панель",
-            )
-            if choice == 1:
-                _open_panel(self, self.ctx, server)
-            return
-        spec = PROTOCOLS_BY_CODE.get(user["protocol_code"], {})
-        limit_value = float(user.get("traffic_limit_gb") or 0)
-        limit_text = "без лимита" if limit_value <= 0 else f"{limit_value:g} ГБ"
-        dialog = LinkDialog(
-            self, title=f"Пользователь · {user['name']}",
-            subtitle=f"{spec.get('name', user['protocol_code'])} · {server['name']} · " + ("демо-данные" if server.get("demo") else "рабочий профиль"),
-            link=user.get("link", ""), conf=user.get("conf", ""), conf_name=f"{safe_filename(user['name'])}-wpp.conf",
-            info_lines=[
-                f"Протокол: {spec.get('name', user['protocol_code'])}",
-                f"Лимит трафика: {limit_text}",
-                f"Статус: {'активен' if user.get('status') == 'active' else 'отключён'}",
-                "Импортируйте ссылку, QR или файл .conf в клиентское приложение." + (" Для AWG откройте профиль в разделе «Ключи»." if user["protocol_code"].startswith("awg") else ""),
-            ],
-            show_qr=True,
-        )
-        self._dialogs.append(dialog)
-        try:
-            dialog.exec()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-
-    def _create_user(self) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Создание пользователей"):
-            return
-        protocols = self.core.db.protocols(server["id"])
-        dialog = UserDialog(self, protocols=protocols)
-        self._dialogs.append(dialog)
-        try:
-            if dialog.exec() != UserDialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-        try:
-            user = self.core.create_user(server["id"], values["name"], values["protocol_code"], values["limit_gb"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось создать пользователя", str(exc))
-            self._refresh_all()
-            return
-        self._refresh_all()
-        self.toast(f"Пользователь {user['name']} создан", "success")
-        self._show_user_link(self.core.db.user(user["id"]) or user)
-        self._refresh_all()
-
-    def _edit_user(self, user: dict) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Изменение пользователей"):
-            return
-        if user.get("source") == "imported":
-            if not self.confirm(
-                "Изменить импортированного пользователя?",
-                f"Пользователь «{user['name']}» создан вне GUI и импортирован с действующего сервера. Изменение затронет его профиль, лимит и статус на сервере (демо-стенд).",
-                confirm_text="Продолжить", tone="warn", icon_name="alert",
-                checkbox_text="Я понимаю, что изменение затронет действующий сервер.",
-                details="Для реального VPS изменения выполняются в веб-панели WPP; это демонстрационный сервер.",
-            ):
-                return
-        protocols = self.core.db.protocols(server["id"])
-        dialog = UserDialog(self, protocols=protocols, payload=user, imported=user.get("source") == "imported")
-        self._dialogs.append(dialog)
-        try:
-            if dialog.exec() != UserDialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-        try:
-            self.core.update_user(user["id"], name=values["name"], protocol_code=values["protocol_code"],
-                                  limit_gb=values["limit_gb"], status=values["status"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось изменить пользователя", str(exc))
-            self._refresh_all()
-            return
-        self.toast("Пользователь обновлён", "success")
-        self._refresh_all()
-
-    def _delete_user(self, user: dict) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Удаление пользователей"):
-            return
-        imported = user.get("source") == "imported"
-        ok = self.confirm(
-            "Удалить пользователя?",
-            f"Пользователь «{user['name']}» будет удалён. " + (
-                "Запись импортирована с действующего сервера — удаление затронет реальный профиль и отзовёт выданные ключи (демо-стенд)."
-                if imported else "Выданные ему ссылки, QR-коды и .conf перестанут работать."
-            ),
-            confirm_text="Удалить пользователя", tone="danger", icon_name="trash",
-            checkbox_text="Я понимаю, что ключи будут отозваны и пользователь потеряет доступ." + (" Изменение затронет действующий сервер." if imported else ""),
-        )
-        if not ok:
-            return
-        try:
-            self.core.delete_user(user["id"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось удалить пользователя", str(exc))
-        self._refresh_all()
+            self.users_table.setCellWidget(row, 5, _cell(Badge("Импортировано", "violet") if user["source"] == "imported" else Badge("Локальные данные", "neutral")))
 
     # ------------------------------------------------------------------
     # Подписки
@@ -756,13 +545,14 @@ class PanelPage(BasePage):
         clear_layout(self.subs_banner_holder)
         clear_layout(self.subs_empty_holder)
         subs = self.core.db.subscriptions(server["id"])
-        editable = self._editable(server)
-        self.add_sub_button.setText("Создать подписку" if editable else "Создать в веб-панели")
         self.subs_summary.setText(f"{len(subs)} подписок · {sum(1 for s in subs if s.get('enabled'))} включено")
         self.subs_table.setVisible(bool(subs))
         self.subs_table.setRowCount(len(subs))
         if not subs:
-            empty = EmptyState("link", "Подписок пока нет", "Создайте подписку, чтобы выдавать одну ссылку для VLESS XHTTP и Hysteria2 с лимитом устройств.")
+            empty = EmptyState(
+                "link", "Подписок нет",
+                "Создайте подписку в веб-панели WPP и пересканируйте сервер — здесь появится её состояние.",
+            )
             self.subs_empty_holder.addWidget(empty)
             return
         for row, sub in enumerate(subs):
@@ -773,134 +563,8 @@ class PanelPage(BasePage):
             devices = f"{sub.get('device_count', 0)} / {sub.get('max_devices', 0)}" if sub.get("max_devices") else "без лимита"
             self.subs_table.setCellWidget(row, 2, _cell(label(devices, "body")))
             self.subs_table.setCellWidget(row, 3, _cell(label(format_traffic(sub.get("traffic_used_gb", 0)), "body")))
-            toggle = ToggleSwitch(checked=bool(sub.get("enabled")))
-            toggle.setEnabled(editable)
-            toggle.toggled.connect(lambda checked, sid=sub["id"]: self._toggle_subscription(sid, checked))
-            self.subs_table.setCellWidget(row, 4, _cell(toggle))
-            self.subs_table.setCellWidget(row, 5, _cell(Badge("Импортировано", "violet") if sub.get("source") == "imported" else Badge("Создана в GUI", "neutral")))
-            actions = QWidget()
-            al = QHBoxLayout(actions)
-            al.setContentsMargins(2, 2, 2, 2)
-            al.setSpacing(2)
-            link_btn = icon_button("qr", "Показать ссылку подписки и QR")
-            link_btn.clicked.connect(lambda checked=False, s=sub: self._show_sub_link(s))
-            edit_btn = icon_button("edit", "Редактировать подписку")
-            edit_btn.clicked.connect(lambda checked=False, s=sub: self._edit_subscription(s))
-            del_btn = icon_button("trash", "Удалить подписку")
-            del_btn.clicked.connect(lambda checked=False, s=sub: self._delete_subscription(s))
-            al.addWidget(link_btn)
-            al.addWidget(edit_btn)
-            al.addWidget(del_btn)
-            self.subs_table.setCellWidget(row, 6, actions)
-
-    def _toggle_subscription(self, sub_id: str, checked: bool) -> None:
-        server = self.current_server()
-        if not server or not self._editable(server):
-            self._refresh_all()
-            return
-        try:
-            self.core.toggle_subscription(sub_id, checked)
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось изменить подписку", str(exc))
-        self._refresh_all()
-
-    def _show_sub_link(self, sub: dict) -> None:
-        server = self.current_server()
-        if not server:
-            return
-        url = self.core.subscription_url(sub) if sub.get("token") else ""
-        if not url:
-            self.message(
-                "Ссылка подписки недоступна", "Токен подписки не импортируется из соображений безопасности. Откройте веб-панель WPP → «Пользователи / Подписки», чтобы скопировать ссылку или показать QR.",
-                tone="info", icon_name="external", secondary_text="Открыть панель",
-            )
-            return
-        protocols = json.loads(sub.get("protocols_json") or "[]")
-        names = ", ".join(PROTOCOLS_BY_CODE.get(c, {}).get("name", c) for c in protocols)
-        dialog = LinkDialog(
-            self, title=f"Подписка · {sub['name']}",
-            subtitle=f"{server['name']} · {names} · {'включена' if sub.get('enabled') else 'выключена'}",
-            link=url, show_qr=True,
-            info_lines=[
-                f"Лимит устройств (HWID): {sub.get('max_devices', 0) or 'без привязки'}",
-                f"Активных устройств: {sub.get('device_count', 0)}",
-                "Ссылка подписки — секрет. Не публикуйте её. При смене ссылки старые ключи устройств отзываются.",
-            ],
-        )
-        self._dialogs.append(dialog)
-        try:
-            dialog.exec()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-
-    def _create_subscription(self) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Создание подписок"):
-            return
-        dialog = SubscriptionDialog(self, protocols=self.core.db.protocols(server["id"]))
-        self._dialogs.append(dialog)
-        try:
-            if dialog.exec() != SubscriptionDialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-        try:
-            sub = self.core.create_subscription(server["id"], values["name"], values["max_devices"], values["protocols"])
-            if not values["enabled"]:
-                self.core.toggle_subscription(sub["id"], False)
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось создать подписку", str(exc))
-            self._refresh_all()
-            return
-        self._refresh_all()
-        self.toast("Подписка создана", "success")
-        self._show_sub_link(self.core.db.subscription(sub["id"]) or sub)
-        self._refresh_all()
-
-    def _edit_subscription(self, sub: dict) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Изменение подписок"):
-            return
-        payload = dict(sub)
-        payload["protocols"] = json.loads(sub.get("protocols_json") or "[]")
-        dialog = SubscriptionDialog(self, protocols=self.core.db.protocols(server["id"]), payload=payload)
-        self._dialogs.append(dialog)
-        try:
-            if dialog.exec() != SubscriptionDialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-        try:
-            self.core.update_subscription(sub["id"], name=values["name"], max_devices=values["max_devices"],
-                                          protocols=values["protocols"], enabled=values["enabled"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось изменить подписку", str(exc))
-        self.toast("Подписка обновлена", "success")
-        self._refresh_all()
-
-    def _delete_subscription(self, sub: dict) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Удаление подписок"):
-            return
-        ok = self.confirm(
-            "Удалить подписку?",
-            f"Подписка «{sub['name']}» будет удалена, её ссылка отозвана, устройства потеряют доступ. "
-            + ("Запись импортирована с действующего сервера — изменение затронет реальные данные (демо-стенд)." if sub.get("source") == "imported" else ""),
-            confirm_text="Удалить подписку", tone="danger", icon_name="trash",
-            checkbox_text="Я понимаю, что ссылка будет отозвана и устройства потеряют доступ." + (" Изменение затронет действующий сервер." if sub.get("source") == "imported" else ""),
-        )
-        if not ok:
-            return
-        try:
-            self.core.delete_subscription(sub["id"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось удалить подписку", str(exc))
-        self._refresh_all()
+            self.subs_table.setCellWidget(row, 4, _cell(Badge("● Включена", "success") if sub.get("enabled") else Badge("○ Выключена", "neutral")))
+            self.subs_table.setCellWidget(row, 5, _cell(Badge("Импортировано", "violet") if sub.get("source") == "imported" else Badge("Локальные данные", "neutral")))
 
     # ------------------------------------------------------------------
     # Ноды
@@ -909,19 +573,12 @@ class PanelPage(BasePage):
         clear_layout(self.nodes_banner_holder)
         clear_layout(self.nodes_layout)
         nodes = self.core.db.nodes(server["id"])
-        editable = self._editable(server)
         self.nodes_summary.setText(f"{len(nodes)} нод · {sum(1 for n in nodes if n.get('status') == 'connected')} подключено")
-        self.add_node_button.setEnabled(True)
-        self.add_node_button.setText("Добавить ноду" if editable else "Добавить в веб-панели")
         if not nodes:
             empty = EmptyState(
-                "server", "Нод пока нет",
-                "Объедините несколько VPS в одну подписку: добавьте сервер с установленной WPP и привязанным доменом как выходную ноду.",
+                "server", "Нод нет",
+                "Ноды настраиваются в веб-панели WPP. После настройки пересканируйте сервер — ноды появятся здесь.",
             )
-            if editable:
-                act = button("Добавить ноду", icon_name="plus", variant="primary")
-                act.clicked.connect(self._add_node)
-                empty.layout().addWidget(act, 0, Qt.AlignmentFlag.AlignCenter)
             self.nodes_layout.addWidget(empty)
             self.nodes_layout.addStretch(1)
             return
@@ -942,86 +599,15 @@ class PanelPage(BasePage):
             elif node["status"] == "unlinked":
                 top.addWidget(Badge("Отвязана только здесь", "warn"))
             else:
-                top.addWidget(Badge(node["status"], "neutral"))
+                top.addWidget(Badge(str(node["status"]), "neutral"))
             if node.get("source") == "imported":
                 top.addWidget(Badge("Импортирована", "violet"))
             top.addStretch(1)
             col.addLayout(top)
             col.addWidget(label(f"{node.get('domain') or 'домен не указан'} · роль: {node.get('role', 'output')}", "muted"))
             cl.addLayout(col, 1)
-            restore = button("Восстановление ноды", icon_name="key", variant="secondary")
-            restore.clicked.connect(lambda checked=False, n=node: self._restore_node(n))
-            cl.addWidget(restore)
-            unlink = button("Отвязать только здесь", icon_name="unlink", variant="dangerOutline")
-            unlink.setEnabled(node.get("status") != "unlinked")
-            unlink.clicked.connect(lambda checked=False, n=node: self._unlink_node(n))
-            cl.addWidget(unlink)
             self.nodes_layout.addWidget(card)
         self.nodes_layout.addStretch(1)
-
-    def _add_node(self) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Добавление нод"):
-            return
-        targets = [s for s in self._installed_servers() if s["id"] != server["id"]]
-        dialog = AddNodeDialog(self, targets=targets, current_server_id=server["id"])
-        self._dialogs.append(dialog)
-        try:
-            if dialog.exec() != AddNodeDialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-        try:
-            self.core.add_node(server["id"], values["target_server_id"], values["name"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось добавить ноду", str(exc))
-            return
-        self.toast("Нода добавлена", "success")
-        self._refresh_all()
-
-    def _restore_node(self, node: dict) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Восстановление ноды"):
-            return
-        dialog = NodeRestoreDialog(self, node=node)
-        self._dialogs.append(dialog)
-        try:
-            if dialog.exec() != NodeRestoreDialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-        try:
-            self.core.restore_node(node["id"], values["token"], values["domain"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось восстановить ноду", str(exc))
-            return
-        self.toast("Node API token обновлён, домен проверен (демо)", "success")
-        self._refresh_all()
-
-    def _unlink_node(self, node: dict) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Отвязка ноды"):
-            return
-        ok = self.confirm(
-            "Отвязать ноду только здесь?",
-            f"Нода «{node['name']}» будет исключена из подписок на этом компьютере. На самом сервере ничего не изменится. "
-            "Ранее выданные на ноде ключи могут остаться активными. Если нода входит в действующий каскад, сначала уберите её из настроек каскада.",
-            confirm_text="Отвязать только здесь", tone="warn", icon_name="unlink",
-            checkbox_text="Я понимаю, что ранее выданные ключи могут остаться активными.",
-        )
-        if not ok:
-            return
-        try:
-            self.core.unlink_node(node["id"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось отвязать ноду", str(exc))
-            return
-        self.toast("Нода отвязана локально", "warn")
-        self._refresh_all()
 
     # ------------------------------------------------------------------
     # Каскады
@@ -1030,14 +616,14 @@ class PanelPage(BasePage):
         clear_layout(self.cascade_banner_holder)
         clear_layout(self.cascade_empty_holder)
         rows = self.core.db.cascades(server["id"])
-        editable = self._editable(server)
         self.cascade_summary.setText(f"{len(rows)} каскадов")
-        self.add_cascade_button.setEnabled(True)
-        self.add_cascade_button.setText("Настроить каскад" if editable else "Настроить в веб-панели")
         self.cascade_table.setVisible(bool(rows))
         self.cascade_table.setRowCount(len(rows))
         if not rows:
-            empty = EmptyState("route", "Каскадов пока нет", "Настройте SSH-мост: входной VPS принимает подключение, выходной VPS выпускает трафик в интернет. После настройки проверьте маршрут по внешнему IP.")
+            empty = EmptyState(
+                "route", "Каскадов нет",
+                "SSH-мост настраивается в веб-панели WPP. После настройки пересканируйте сервер — каскады появятся здесь.",
+            )
             self.cascade_empty_holder.addWidget(empty)
             return
         self.cascade_banner_holder.addWidget(Banner(
@@ -1059,78 +645,6 @@ class PanelPage(BasePage):
             self.cascade_table.setCellWidget(row, 3, _cell(badge))
             last = cascade.get("last_check") or ""
             self.cascade_table.setCellWidget(row, 4, _cell(label(cascade.get("route_exit_ip") or ("проверка не выполнялась" if not last else "—"), "small")))
-            actions = QWidget()
-            al = QHBoxLayout(actions)
-            al.setContentsMargins(2, 2, 2, 2)
-            al.setSpacing(2)
-            check_btn = icon_button("activity", "Проверить маршрут каскада")
-            check_btn.clicked.connect(lambda checked=False, c=cascade: self._check_cascade(c))
-            del_btn = icon_button("trash", "Удалить каскад")
-            del_btn.clicked.connect(lambda checked=False, c=cascade: self._delete_cascade(c))
-            al.addWidget(check_btn)
-            al.addWidget(del_btn)
-            self.cascade_table.setCellWidget(row, 5, actions)
-
-    def _create_cascade(self) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Настройка каскада"):
-            return
-        targets = [s for s in self._installed_servers() if s["id"] != server["id"]]
-        dialog = CascadeDialog(self, servers=targets, current_server=server)
-        self._dialogs.append(dialog)
-        try:
-            if dialog.exec() != CascadeDialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-        try:
-            self.core.create_cascade(server["id"], values["name"], values["entry_server_id"], values["protocol_code"], values["exit_host"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось настроить каскад", str(exc))
-            return
-        self.toast("Каскад настроен. Не забудьте проверить маршрут", "success")
-        self._refresh_all()
-
-    def _check_cascade(self, cascade: dict) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Проверка маршрута каскада"):
-            return
-        try:
-            row = self.core.check_cascade_route(cascade["id"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось проверить маршрут", str(exc))
-            return
-        ok = row.get("status") == "verified"
-        self.message(
-            "Маршрут каскада подтверждён" if ok else "Маршрут не подтверждён",
-            (
-                f"Внешний IP с подключённого устройства совпал с адресом выходного VPS: {row.get('route_exit_ip')}.\n\n"
-                if ok else
-                f"Внешний IP не совпал с ожидаемым адресом выходного VPS {row.get('exit_host')}. Проверьте настройки SSH-моста и повторите проверку.\n\n"
-            ) + "Это демонстрационная проверка маршрута. На реальном VPS она выполняется из веб-панели WPP в разделе «Каскад».",
-            tone="success" if ok else "warn", icon_name="check-circle" if ok else "alert",
-        )
-        self._refresh_all()
-
-    def _delete_cascade(self, cascade: dict) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Удаление каскада"):
-            return
-        ok = self.confirm(
-            "Удалить каскад?",
-            f"Каскад «{cascade['name']}» будет удалён. Подключения, использующие его как маршрут, могут потерять доступ к интернету.",
-            confirm_text="Удалить каскад", tone="danger", icon_name="trash",
-            checkbox_text="Я понимаю, что подключения через этот каскад могут перестать работать.",
-        )
-        if not ok:
-            return
-        try:
-            self.core.delete_cascade(cascade["id"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось удалить каскад", str(exc))
-        self._refresh_all()
 
     # ------------------------------------------------------------------
     # Домен
@@ -1162,7 +676,8 @@ class PanelPage(BasePage):
             f"действителен, осталось {cert.get('days_left')} дн." if cert.get("valid") else "не подтверждён с этой машины"
         )
         for caption, value in (("Сертификат", cert_text), ("Издатель", (cert or {}).get("issuer") or "—"),
-                               ("IPv4 VPS", server["host"]), ("Режим", "Демо-стенд" if server.get("demo") else "Реальный VPS")):
+                               ("IPv4 VPS", server["host"]),
+                               ("Режим", "Только мониторинг" if server.get("management_mode") == "readonly" else "Управлять как есть")):
             block = QVBoxLayout(); block.setSpacing(1)
             block.addWidget(label(caption, "small"))
             block.addWidget(label(str(value), "body"))
@@ -1171,36 +686,10 @@ class PanelPage(BasePage):
         self.domain_card_holder.addLayout(info)
         row = QHBoxLayout()
         row.addStretch(1)
-        if not server.get("demo") or server.get("management_mode") == "readonly":
-            note = button("Открыть веб-панель для привязки", icon_name="external", variant="secondary")
-            note.clicked.connect(self._open_current_panel)
-            row.addWidget(note)
-        elif self._editable(server):
-            change = button("Сменить домен" if domain else "Привязать домен", icon_name="globe", variant="primary")
-            change.clicked.connect(self._change_domain)
-            row.addWidget(change)
+        note = button("Открыть веб-панель для привязки", icon_name="external", variant="secondary")
+        note.clicked.connect(self._open_current_panel)
+        row.addWidget(note)
         self.domain_card_holder.addLayout(row)
-
-    def _change_domain(self) -> None:
-        server = self.current_server()
-        if not server or not self._guard_edit("Смена домена панели"):
-            return
-        dialog = DomainDialog(self, server=server)
-        self._dialogs.append(dialog)
-        try:
-            if dialog.exec() != DomainDialog.DialogCode.Accepted:
-                return
-            values = dialog.values()
-        finally:
-            if dialog in self._dialogs:
-                self._dialogs.remove(dialog)
-        try:
-            self.core.set_server_domain(server["id"], values["domain"])
-        except Exception as exc:  # noqa: BLE001
-            self.error("Не удалось привязать домен", str(exc))
-            return
-        self.toast(f"Домен {values['domain']} привязан к панели (демо-стенд)", "success")
-        self._refresh_all()
 
     # ------------------------------------------------------------------
     # Порты

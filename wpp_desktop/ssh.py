@@ -15,7 +15,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -43,7 +42,6 @@ class SSHConfig:
     password: str = ""
     key_path: str = ""
     key_passphrase: str = ""
-    demo: bool = False
     timeout: int = 15
     extra: dict = field(default_factory=dict)
 
@@ -52,30 +50,28 @@ class SSHConfig:
         self.port = validate_port(self.port)
         self.user = validate_username(self.user)
         self.auth_type = "key" if self.auth_type == "key" else "password"
-        if not self.demo:
-            if self.auth_type == "password" and not self.password:
-                raise SSHError("Не указан пароль SSH")
-            if self.auth_type == "key":
-                if not self.key_path:
-                    raise SSHError("Не указан путь к приватному SSH-ключу")
-                key = Path(self.key_path).expanduser()
-                if not key.is_file():
-                    raise SSHError(f"SSH-ключ не найден: {key}")
-                self.key_path = str(key)
+        if self.auth_type == "password" and not self.password:
+            raise SSHError("Не указан пароль SSH")
+        if self.auth_type == "key":
+            if not self.key_path:
+                raise SSHError("Не указан путь к приватному SSH-ключу")
+            key = Path(self.key_path).expanduser()
+            if not key.is_file():
+                raise SSHError(f"SSH-ключ не найден: {key}")
+            self.key_path = str(key)
         return self
 
     @classmethod
     def from_server(cls, server: dict, secrets=None) -> "SSHConfig":
         password = ""
         passphrase = ""
-        if secrets is not None and not server.get("demo"):
+        if secrets is not None:
             password = secrets.get("ssh_password", server["id"]) or ""
             passphrase = secrets.get("ssh_key_passphrase", server["id"]) or ""
         return cls(
             host=server["host"], port=int(server.get("ssh_port", 22)), user=server.get("ssh_user", "root"),
             auth_type=server.get("auth_type", "password"), password=password,
             key_path=server.get("key_path", ""), key_passphrase=passphrase,
-            demo=bool(server.get("demo")),
         )
 
 
@@ -216,8 +212,6 @@ class SSHClient:
         pty: bool = False,
     ) -> str:
         """Выполняет команду, возвращает stdout+stderr. Не буферизует пароли в логах."""
-        if self.config.demo:
-            raise SSHError("Демо-сервер не выполняет реальные SSH-команды")
         last_error: Exception | None = None
         for attempt in range(max(1, retries)):
             try:
@@ -293,7 +287,6 @@ class SSHClient:
 
         deadline = time.monotonic() + max(1, timeout)
         timed_out = False
-        finished = False
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -307,7 +300,6 @@ class SSHClient:
                     continue
                 continue
             if item is None:
-                finished = True
                 break
             safe = redact(item)
             lines.append(safe)

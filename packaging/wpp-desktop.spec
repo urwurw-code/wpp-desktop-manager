@@ -12,12 +12,7 @@ a = Analysis(
         (str(ROOT / "assets" / "icon.ico"), "assets"),
         (str(ROOT / "README.md"), "."),
     ],
-    hiddenimports=[
-        "reportlab.graphics.barcode.qr",
-        "reportlab.graphics.barcode.qrencoder",
-        "reportlab.graphics.shapes",
-        "reportlab.graphics.barcode.common",
-    ],
+    hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -47,4 +42,3 @@ exe = EXE(
     entitlements_file=None,
     icon=str(ROOT / "assets" / "icon.ico"),
 )
-

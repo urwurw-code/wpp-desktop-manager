@@ -3,25 +3,23 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout,
-    QWidget,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from .. import __version__
 from ..config import APP_NAME, REPO_URL
 from ..dialogs import MessageDialog, _field_label, _form
 from ..i18n import set_language
-from ..icons import icon, icon_label_pixmap
-from ..security import SecretStoreError, ValidationError, validate_email
-from ..theme import palette, set_theme
-from ..widgets import Badge, Banner, Card, IconTile, PageHeader, button, clear_layout, label
+from ..icons import icon
+from ..security import SecretStoreError, ValidationError
+from ..theme import palette
+from ..widgets import Badge, Banner, Card, IconTile, PageHeader, button, label
 from ..workers import FunctionWorker
 from .base import BasePage
 
@@ -246,7 +244,7 @@ class SettingsPage(BasePage):
             self.storage_info = label("", "muted", wrap=True)
             storage.body.addWidget(self.storage_info)
             storage.body.addWidget(Banner(
-                "Пароли SSH, пароль администратора панели, Node API token, passphrase ключей, API-ключи и токен Telegram шифруются отдельно. "
+                "Пароли SSH, пароль администратора панели, passphrase ключей, API-ключи и токен Telegram шифруются отдельно. "
                 "В журнал и экспорт конфигурации они не попадают; секретные поля показываются как •••.",
                 "success", icon_name="shield",
             ))
@@ -332,7 +330,7 @@ class SettingsPage(BasePage):
                 "• подключать существующие VPS и открывать мастер установки;",
                 "• пересканировать сервер и показывать дрейф конфигурации;",
                 "• обновлять, делать бэкап, откатывать и удалять панель — только после подтверждения и с автоматическим бэкапом;",
-                "• включать протоколы и создавать пользователей на демо-стенде;",
+                "• открывать веб-панель WPP для изменения протоколов, пользователей, подписок и домена;",
                 "• объяснять, почему протокол может не работать, по последнему снимку сервера.",
             ):
                 help_card.body.addWidget(label(text, "muted", wrap=True))
@@ -618,8 +616,7 @@ class SettingsPage(BasePage):
         self.ctx.data_changed.emit("settings")
         self.message(
             "Конфигурация импортирована",
-            f"Добавлено серверов: {result.get('servers_imported', 0)}. Секреты не импортировались: для реальных VPS введите пароль SSH или выберите ключ при первом пересканировании. "
-            "Демо-серверы продолжают работать без доступов.",
+            f"Добавлено серверов: {result.get('servers_imported', 0)}. Секреты не импортировались: для каждого VPS введите пароль SSH или выберите ключ при первом пересканировании.",
             tone="success", icon_name="check-circle",
         )
         self.on_show()

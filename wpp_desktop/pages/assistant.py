@@ -8,11 +8,11 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPlainTextEdit, QScrollArea,
-    QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QScrollArea, QSizePolicy,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
-from ..dialogs import ConfirmDialog, MessageDialog, OperationDialog
+from ..dialogs import ConfirmDialog
 from ..icons import icon
 from ..servermap import _open_panel
 from ..theme import palette
@@ -789,7 +789,7 @@ class AssistantPage(BasePage):
     def _handle_ui_tool(self, tool: str, args: dict) -> str:
         if tool == "open_connect_wizard":
             from ..wizard_connect import ConnectWizard
-            prefill = {"mode": args.get("mode", "A"), "host": args.get("host", ""), "panel_url": args.get("panel_url", "")}
+            prefill = {"mode": args.get("mode", "A"), "host": args.get("host", "")}
             dialog = ConnectWizard(self, self.ctx, prefill)
             self._dialogs.append(dialog)
             try:
@@ -862,20 +862,6 @@ class AssistantPage(BasePage):
             return "\n".join(lines)
         if tool == "analyze_protocol":
             return analyze_protocol(self.core, sid, args.get("code", ""))
-        if tool == "configure_protocol":
-            from ..config import PROTOCOLS_BY_CODE
-            proto = self.core.configure_protocol(
-                sid, args.get("code", ""), enabled=bool(args.get("enabled", True)),
-                port=args.get("port"), transport=args.get("transport"),
-            )
-            spec = PROTOCOLS_BY_CODE.get(args.get("code", ""), {})
-            return f"{spec.get('name', args.get('code'))} {'включён' if proto.get('enabled') else 'выключен'} на порту {proto.get('port')}/{proto.get('transport')}."
-        if tool == "create_user":
-            user = self.core.create_user(sid, args.get("name", "new-user"), args.get("protocol_code", "vless_xhttp"), float(args.get("limit_gb", 0) or 0))
-            return f"Пользователь «{user['name']}» создан. Ссылка, QR-код и файл .conf доступны на вкладке «Панель → Пользователи»."
-        if tool == "create_subscription":
-            sub = self.core.create_subscription(sid, args.get("name", "Новая подписка"), int(args.get("max_devices", 2)), args.get("protocols") or ["vless_xhttp", "hysteria2"])
-            return f"Подписка «{sub['name']}» создана. Ссылка и QR доступны на вкладке «Панель → Подписки»."
         if tool == "backup":
             backup = self.core.create_backup(sid, progress, kind=args.get("kind", "manual"), note="Резервная копия по плану AI-ассистента")
             name = Path(backup.get("path", "")).name
@@ -898,7 +884,4 @@ class AssistantPage(BasePage):
         if tool == "unlink_server":
             self.core.unlink_server_local(sid)
             return "Сервер отвязан только на этом компьютере. На VPS ничего не изменялось; ранее выданные ключи могут оставаться активными."
-        if tool == "set_domain":
-            self.core.set_server_domain(sid, args.get("domain", ""))
-            return f"Домен {args.get('domain')} привязан к панели (демо-стенд). Напоминание: A-запись на VPS и режим «Только DNS»."
         raise ValueError(f"Инструмент {tool} не поддерживается ассистентом")

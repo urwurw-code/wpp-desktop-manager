@@ -611,9 +611,12 @@ class Database:
     # -- экспорт / импорт конфигурации ------------------------------------
     def export_config(self) -> dict:
         """Экспорт без секретов: пароли/ключи/токены в файл не попадают."""
+        server_rows = [s for s in self.servers() if not s.get("demo")]
         servers = []
-        for s in self.servers():
-            public = {k: v for k, v in s.items() if k not in ("snapshot_json",)}
+        for s in server_rows:
+            # demo исключён из экспорта: старые профили 0.1.0 не должны
+            # возвращать фиктивные серверы через импорт конфигурации.
+            public = {k: v for k, v in s.items() if k not in ("snapshot_json", "demo")}
             servers.append(public)
         settings_keys = [
             "theme", "language", "profile_name", "ai_provider", "ai_base_url", "ai_model",
@@ -621,7 +624,7 @@ class Database:
         ]
         settings = {key: self.setting(key) for key in settings_keys if self.one("SELECT 1 AS x FROM settings WHERE key=?", (key,))}
         inventory = {}
-        for s in self.servers():
+        for s in server_rows:
             sid = s["id"]
             inventory[sid] = {
                 "protocols": self.protocols(sid),
@@ -656,15 +659,22 @@ class Database:
             for raw in servers:
                 if not isinstance(raw, dict) or not raw.get("id") or not raw.get("host"):
                     continue
+                if raw.get("demo"):
+                    # Импорт из старой версии: демо-записи не восстанавливаем.
+                    continue
                 existing = self.server(raw["id"])
                 if existing and mode == "merge":
                     continue
                 if existing:
                     for table in ("protocols", "users", "subscriptions", "nodes", "cascades"):
                         self.execute(f"DELETE FROM {table} WHERE server_id=?", (raw["id"],))
+                    # Старые доступы от заменяемого сервера не должны
+                    # использоваться для нового хоста с тем же id.
+                    self.execute("DELETE FROM secrets WHERE owner_id=?", (raw["id"],))
                     self.execute("DELETE FROM servers WHERE id=?", (raw["id"],))
-                data = {k: v for k, v in raw.items() if k not in ("created_at", "updated_at")}
+                data = {k: v for k, v in raw.items() if k not in ("created_at", "updated_at", "demo")}
                 data["linked"] = 1
+                data["demo"] = 0
                 self.insert_server(data)
                 inv = (payload.get("inventory") or {}).get(raw["id"], {})
                 for p in inv.get("protocols", []):

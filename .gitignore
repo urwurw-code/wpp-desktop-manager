@@ -9,3 +9,7 @@ build/
 /dist/
 /dist-old/
 /release/
+/release-debug/
+/build-debug/
+/.pytools/
+/.wpp-exe-*/

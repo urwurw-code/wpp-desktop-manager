@@ -1,32 +1,29 @@
 """Мастер «Подключить действующий VPS».
 
-Три режима: A — автообнаружение по SSH, B — импорт из панели (демо-стенд;
-для реального VPS предлагается режим A, т.к. у WPP нет полного API),
-C — ручная настройка. Мастер никогда не запускает install.sh.
+Два режима: автообнаружение по SSH и ручная настройка. Мастер никогда не
+запускает install.sh и не изменяет конфигурацию на сервере.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-    QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout,
-    QWidget,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QPushButton, QRadioButton, QScrollArea, QSizePolicy,
+    QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from .config import DEMO_LATEST, PORT_SPECS, PROTOCOL_CATALOG, PROTOCOLS_BY_CODE, is_stable_tag
-from .dialogs import ConfirmDialog, MessageDialog, _field_label, _form
-from .discovery import build_checks, demo_scan, diff_snapshots
+from .config import FALLBACK_LATEST, PORT_SPECS, PROTOCOL_CATALOG, is_stable_tag
+from .dialogs import ConfirmDialog, MessageDialog
+from .discovery import build_checks
 from .servermap import ServerMapWidget, _open_panel
 from .theme import palette
 from .widgets import (
-    Badge, Banner, CollapsibleLog, IconTile, LiveLog, StepIndicator, button, clear_layout,
-    label, repolish, setup_table,
+    Badge, Banner, IconTile, LiveLog, StepIndicator, button, clear_layout,
+    label, repolish,
 )
 from .workers import FunctionWorker
 
@@ -74,7 +71,6 @@ class ConnectWizard(QDialog):
         self.mode = "A"
         self.scan: dict | None = None
         self.connection_ok = False
-        self.panel_ok = False
         self.server_id = ""
         self.management_intent = "manage"
         self._busy = False
@@ -101,7 +97,7 @@ class ConnectWizard(QDialog):
         col.addWidget(label("Добавить новый VPS" if self.new_server else "Подключить действующий VPS", "h2"))
         col.addWidget(label(
             "Укажите доступы и проверьте требования перед установкой WPP." if self.new_server
-            else "Автообнаружение, импорт или ручная настройка — без переустановки и перезаписи конфигурации.",
+            else "Автообнаружение или ручная настройка — без переустановки и перезаписи конфигурации.",
             "muted",
         ))
         head.addLayout(col, 1)
@@ -172,9 +168,8 @@ class ConnectWizard(QDialog):
         passphrase = QLineEdit()
         passphrase.setEchoMode(QLineEdit.EchoMode.Password)
         passphrase.setPlaceholderText("Если ключ зашифрован — необязательно")
-        demo = QCheckBox("Демо-стенд: имитировать сервер без сетевых запросов")
         fields.update({"name": name, "host": host, "ssh_port": port, "ssh_user": user, "auth_type": auth,
-                       "password": password, "key_path": key_edit, "passphrase": passphrase, "demo": demo,
+                       "password": password, "key_path": key_edit, "passphrase": passphrase,
                        "key_row": key_row, "_labels": labels})
         row_index = 0
         def add_row(text: str, field: QWidget, label_key: str = "") -> None:
@@ -200,7 +195,6 @@ class ConnectWizard(QDialog):
         add_row("Пароль SSH", password, "password")
         add_row("Приватный ключ", key_row, "key_row")
         add_row("Парольная фраза ключа", passphrase, "passphrase")
-        add_row("", demo)
         if for_manual:
             note = label("Если автообнаружение не сработало, укажите состояние панели вручную на следующем шаге. Доступы по SSH всё равно понадобятся для управления и бэкапов.", "small", wrap=True)
             grid.addWidget(note, row_index, 0, 1, 2)
@@ -237,7 +231,7 @@ class ConnectWizard(QDialog):
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
         self.mode_buttons: dict[str, ModeChip] = {}
-        for code, text in (("A", "A · Автообнаружение"), ("B", "B · Импорт из панели"), ("C", "C · Вручную")):
+        for code, text in (("A", "A · Автообнаружение"), ("C", "C · Ручная настройка")):
             chip = ModeChip(text)
             chip.clicked.connect(lambda checked=False, c=code: self._set_mode(c))
             self.mode_group.addButton(chip)
@@ -251,43 +245,6 @@ class ConnectWizard(QDialog):
         self.access_stack = QStackedWidget()
         a_widget, self.fields_a = self._access_form()
         self.access_stack.addWidget(a_widget)
-        # B
-        b_widget = QWidget()
-        b_form = _form()
-        self.panel_url_edit = QLineEdit()
-        self.panel_url_edit.setPlaceholderText("https://panel.example.com")
-        self.panel_login_edit = QLineEdit()
-        self.panel_login_edit.setPlaceholderText("Логин администратора панели")
-        self.panel_password_edit = QLineEdit()
-        self.panel_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.panel_password_edit.setPlaceholderText("Пароль администратора панели")
-        self.fields_b = {
-            "panel_url": self.panel_url_edit, "panel_login": self.panel_login_edit,
-            "panel_password": self.panel_password_edit,
-        }
-        b_form.addRow(_field_label("HTTPS-адрес панели"), self.panel_url_edit)
-        b_form.addRow(_field_label("Логин администратора"), self.panel_login_edit)
-        b_form.addRow(_field_label("Пароль администратора"), self.panel_password_edit)
-        b_lay = QVBoxLayout(b_widget)
-        b_lay.setContentsMargins(0, 0, 0, 0)
-        b_lay.setSpacing(10)
-        b_lay.addLayout(b_form)
-        self.b_demo = QCheckBox("Демо-стенд: импортировать данные синтетической панели")
-        b_lay.addWidget(self.b_demo)
-        self.banner_b = Banner(
-            "У WPP нет полного публичного API для протоколов, подписок и шаблонов подключений. "
-            "Импорт из реальной веб-панели в этой версии не выполняется: используйте режим A "
-            "(автообнаружение по SSH) — он прочитает реестр подключений и пользователей напрямую с сервера.",
-            "warn", title="Режим B для реальной панели ограничен",
-        )
-        b_lay.addWidget(self.banner_b)
-        b_buttons = QHBoxLayout()
-        b_buttons.addStretch(1)
-        self.b_to_a_button = button("Перейти к режиму A", icon_name="refresh", variant="secondary")
-        self.b_to_a_button.clicked.connect(self._switch_b_to_a)
-        b_buttons.addWidget(self.b_to_a_button)
-        b_lay.addLayout(b_buttons)
-        self.access_stack.addWidget(b_widget)
         # C
         c_widget, self.fields_c = self._access_form(for_manual=True)
         self.access_stack.addWidget(c_widget)
@@ -302,9 +259,6 @@ class ConnectWizard(QDialog):
         self.check_button = button("Проверить подключение", icon_name="shield", variant="secondary")
         self.check_button.clicked.connect(self._check_connection)
         self.access_actions.addWidget(self.check_button)
-        self.fill_demo_button = button("Заполнить демо-стенд", icon_name="sparkles", variant="ghost")
-        self.fill_demo_button.clicked.connect(self._fill_demo)
-        self.access_actions.addWidget(self.fill_demo_button)
         lay.addLayout(self.access_actions)
         lay.addStretch(1)
         for key, f in self.fields_a.items():
@@ -314,8 +268,6 @@ class ConnectWizard(QDialog):
                 f.valueChanged.connect(self._invalidate)
             elif key == "auth_type":
                 f.currentIndexChanged.connect(self._invalidate)
-            elif key == "demo":
-                f.stateChanged.connect(self._invalidate)
         for key, f in self.fields_c.items():
             if key in ("name", "host", "ssh_user", "password", "key_path", "passphrase"):
                 f.textChanged.connect(self._invalidate)
@@ -323,11 +275,6 @@ class ConnectWizard(QDialog):
                 f.valueChanged.connect(self._invalidate)
             elif key == "auth_type":
                 f.currentIndexChanged.connect(self._invalidate)
-            elif key == "demo":
-                f.stateChanged.connect(self._invalidate)
-        for f in (self.panel_url_edit, self.panel_login_edit, self.panel_password_edit):
-            f.textChanged.connect(self._invalidate)
-        self.b_demo.stateChanged.connect(self._invalidate)
         return page
 
     def _build_scan_step(self) -> QWidget:
@@ -412,7 +359,7 @@ class ConnectWizard(QDialog):
         mcol1.setSpacing(6)
         self.manual_installed = QCheckBox("WPP установлена")
         self.manual_installed.setChecked(True)
-        self.manual_version = QLineEdit(DEMO_LATEST)
+        self.manual_version = QLineEdit(FALLBACK_LATEST)
         self.manual_version.setPlaceholderText("v3.0.3")
         self.manual_domain = QLineEdit()
         self.manual_domain.setPlaceholderText("panel.example.com (необязательно)")
@@ -493,7 +440,7 @@ class ConnectWizard(QDialog):
         options = [
             ("manage", "Управлять как есть", "Рекомендуется для действующих VPS", "Программа подключается, импортирует данные и берёт на себя мониторинг и безопасные операции. install.sh не запускается, конфиги не перезаписываются.", "shield", "accent", True),
             ("update", "Обновить до последней версии", "После подключения", "Будет предложено обновление: сначала автоматический бэкап, затем /usr/local/sbin/web-panel-proxy-update --ref <tag> и проверка.", "updates", "blue", False),
-            ("readonly", "Только мониторинг", "Без права изменений", "Сервер и панель доступны для просмотра, пересканирования и диагностики. Обновление, установка, удаление и изменение протоколов запрещены.", "eye", "violet", False),
+            ("readonly", "Только мониторинг", "Без права изменений", "Сервер и панель доступны для просмотра, пересканирования и диагностики. Обновление, установка и удаление панели запрещены. Протоколы, пользователи и подписки в любом режиме изменяются только в веб-панели WPP.", "eye", "violet", False),
             ("reinstall", "Переустановить с нуля", "Опасно · данные будут потеряны", "Полная переустановка WPP. Потребуется отдельное подтверждение вводом слова ПЕРЕУСТАНОВИТЬ; перед этим будет создан бэкап. install.sh никогда не запускается автоматически.", "alert", "danger", False),
         ]
         for code, title, badge, text, icon_name, tone, default in options:
@@ -621,118 +568,48 @@ class ConnectWizard(QDialog):
             if host:
                 self.fields_a["host"].setText(host)
                 self.fields_a["name"].setText("VPS · " + host)
-            if self.prefill.get("demo"):
-                self.fields_a["name"].setText("Демо · новый VPS")
-                self.fields_a["host"].setText(host or "203.0.113.77")
-                self.fields_a["password"].setText("demo-only-password")
-                self.fields_a["demo"].setChecked(True)
             self.stepper.setVisible(False)
             self._update_footer()
             return
         mode = str(self.prefill.get("mode", "A")).upper()
-        if mode not in ("A", "B", "C"):
+        if mode not in ("A", "C"):
             mode = "A"
         self._set_mode(mode, initial=True)
         host = str(self.prefill.get("host", "") or "").strip()
         if host:
-            fields = self.fields_b if mode == "B" else self.fields_c if mode == "C" else self.fields_a
-            if mode != "B" and "host" in fields:
-                fields["host"].setText(host)
-        if mode == "B":
-            url = str(self.prefill.get("panel_url", "") or "").strip()
-            if url:
-                self.panel_url_edit.setText(url)
-            else:
-                self._fill_demo_b()
-        elif host:
             self.fields_a["host"].setText(host)
             self.fields_c["host"].setText(host)
 
     def _set_mode(self, code: str, *, initial: bool = False) -> None:
         self.mode = code
-        self.access_stack.setCurrentIndex({"A": 0, "B": 1, "C": 2}[code])
+        self.access_stack.setCurrentIndex(0 if code == "A" else 1)
         for c, chip in self.mode_buttons.items():
             chip.setChecked(c == code)
-        self.mode_hint.setText({
-            "A": "Рекомендуемый режим для действующего VPS",
-            "B": "Импорт из веб-панели · демо-стенд",
-            "C": "Если автообнаружение не сработало",
-        }[code])
-        self.check_button.setVisible(code != "B")
-        self.fill_demo_button.setVisible(code in ("A", "C", "B"))
-        self.fill_demo_button.setText("Заполнить демо-стенд" if code != "B" else "Подставить демо-панель")
-        if code == "B":
-            self.b_demo.setChecked(True)
-            if not self.panel_url_edit.text():
-                self._fill_demo_b()
+        self.mode_hint.setText("Рекомендуемый режим для действующего VPS" if code == "A" else "Если автообнаружение не сработало")
+        self.check_button.setVisible(code == "A")
         self.connection_ok = False
-        self.panel_ok = False
         self._clear_checks()
         if not initial:
             self._update_footer()
 
     def _invalidate(self, *args) -> None:
-        if self.mode == "B":
-            self.panel_ok = False
-        else:
-            self.connection_ok = False
+        self.connection_ok = False
         self._clear_checks()
         self._update_footer()
 
     def _clear_checks(self) -> None:
         clear_layout(self.check_area)
 
-    def _fill_demo(self) -> None:
-        if self.mode == "B":
-            self._fill_demo_b()
-            return
-        fields = self.fields_c if self.mode == "C" else self.fields_a
-        fields["name"].setText("Демо · существующий VPS" if self.mode == "A" else "Демо · ручная настройка")
-        fields["host"].setText("203.0.113.77")
-        fields["ssh_port"].setValue(22)
-        fields["ssh_user"].setText("root")
-        fields["auth_type"].setCurrentIndex(0)
-        fields["password"].setText("demo-only-password")
-        fields["demo"].setChecked(True)
-        if self.mode == "A":
-            QTimer.singleShot(60, self._check_connection)
-        else:
-            self._update_footer()
-
-    def _fill_demo_b(self) -> None:
-        self.panel_url_edit.setText("https://panel.hel.demo.example.com")
-        self.panel_login_edit.setText("admin")
-        self.panel_password_edit.setText("demo-panel-password")
-        self.b_demo.setChecked(True)
-        self._update_footer()
-
-    def _switch_b_to_a(self) -> None:
-        url = self.panel_url_edit.text().strip()
-        self._set_mode("A")
-        if url:
-            import re
-            host = re.sub(r"^https?://", "", url).split("/")[0].split(":")[0]
-            self.fields_a["host"].setText(host)
-            self.fields_a["name"].setText("VPS · " + (host or "новый"))
-        self._update_footer()
-
     # ------------------------------------------------------------------
-    # Шаг 1: поля, проверка подключения, панель
+    # Шаг 1: поля и проверка подключения
     # ------------------------------------------------------------------
     def _fields(self) -> dict:
-        if self.mode == "B":
-            return {
-                "name": "Демо · импорт из панели" if self.b_demo.isChecked() else "VPS · импорт из панели",
-                "host": "198.51.100.17", "ssh_port": 22, "ssh_user": "root", "auth_type": "password",
-                "password": "demo-panel-import", "key_path": "", "passphrase": "", "demo": self.b_demo.isChecked(),
-            }
         source = self.fields_c if self.mode == "C" else self.fields_a
         return {
             "name": source["name"].text().strip(), "host": source["host"].text().strip(),
             "ssh_port": source["ssh_port"].value(), "ssh_user": source["ssh_user"].text().strip(),
             "auth_type": source["auth_type"].currentData(), "password": source["password"].text(),
             "key_path": source["key_path"].text().strip(), "passphrase": source["passphrase"].text(),
-            "demo": source["demo"].isChecked(),
         }
 
     def _validate_access_inputs(self, fields: dict) -> bool:
@@ -742,27 +619,22 @@ class ConnectWizard(QDialog):
         if not fields["ssh_user"]:
             self._show_check_error("Укажите SSH-логин")
             return False
-        if not fields["demo"]:
-            if fields["auth_type"] == "password" and not fields["password"]:
-                self._show_check_error("Введите пароль SSH или отметьте демо-стенд")
-                return False
-            if fields["auth_type"] == "key" and not fields["key_path"]:
-                self._show_check_error("Укажите путь к приватному SSH-ключу")
-                return False
+        if fields["auth_type"] == "password" and not fields["password"]:
+            self._show_check_error("Введите пароль SSH")
+            return False
+        if fields["auth_type"] == "key" and not fields["key_path"]:
+            self._show_check_error("Укажите путь к приватному SSH-ключу")
+            return False
         return True
 
     def _show_check_error(self, message: str) -> None:
         self._clear_checks()
-        b = Banner(message, "danger")
-        self.check_area.addWidget(b)
+        self.check_area.addWidget(Banner(message, "danger"))
 
     def _check_connection(self) -> None:
         if self._busy:
             return
         self._clear_checks()
-        if self.mode == "B":
-            self._check_panel()
-            return
         fields = self._fields()
         if not self._validate_access_inputs(fields):
             return
@@ -771,10 +643,9 @@ class ConnectWizard(QDialog):
         self.check_button.setEnabled(False)
         self.check_button.setText("Проверяем…")
         self._update_footer()
-        checking = Banner("Проверяем ping/SSH-вход, ОС и архитектуру, root, curl/git, порт 443/tcp…", "info")
+        checking = Banner("Проверяем SSH-вход, ОС и архитектуру, root, curl/git, порт 443/tcp…", "info")
         self.check_area.addWidget(checking)
-        # Поля для ядра: используем payload без имени
-        payload = {k: fields[k] for k in ("host", "ssh_port", "ssh_user", "auth_type", "password", "key_path", "passphrase", "demo")}
+        payload = {k: fields[k] for k in ("host", "ssh_port", "ssh_user", "auth_type", "password", "key_path", "passphrase")}
         worker = FunctionWorker(lambda progress: self.core.test_connection(payload))
         self._check_worker = worker
         worker.succeeded.connect(self._on_check_done)
@@ -835,36 +706,6 @@ class ConnectWizard(QDialog):
         lay.addWidget(detail, 1, Qt.AlignmentFlag.AlignVCenter)
         return frame
 
-    def _check_panel(self) -> None:
-        if not self.b_demo.isChecked():
-            self._clear_checks()
-            self.panel_ok = False
-            self.check_area.addWidget(Banner(
-                "Импорт из реальной веб-панели в этой версии не поддерживается: у WPP нет полного публичного API, "
-                "а встроенный headless-браузер не входит в сборку. Нажмите «Перейти к режиму A» — он прочитает данные по SSH.",
-                "warn", title="Режим B недоступен для реального VPS",
-            ))
-            self._update_footer()
-            return
-        url = self.panel_url_edit.text().strip()
-        if not url.startswith("https://"):
-            self._show_check_error("Укажите HTTPS-адрес панели, например https://panel.example.com")
-            return
-        if not self.panel_login_edit.text().strip() or not self.panel_password_edit.text():
-            self._show_check_error("Введите логин и пароль администратора панели (для демо-стенда они уже подставлены)")
-            return
-        self.panel_ok = True
-        self._clear_checks()
-        checks = [
-            {"label": "Доступность панели", "status": "ok", "detail": "Демо-стенд: HTTPS-панель отвечает, сертификат действителен"},
-            {"label": "Учётные данные администратора", "status": "ok", "detail": "Демо-стенд: вход выполнен, сессия администратора получена"},
-            {"label": "Данные для импорта", "status": "ok", "detail": "Протоколы, пользователи, подписки, ноды и каскады будут прочитаны из демо-снимка"},
-        ]
-        for c in checks:
-            self.check_area.addWidget(self._check_row(c))
-        self.check_area.addWidget(Banner("Для демо-стенда импорт имитируется. На реальном VPS используйте режим A.", "info"))
-        self._update_footer()
-
     def _worker_finished(self) -> None:
         worker = self.sender()
         if worker is self._check_worker:
@@ -899,18 +740,6 @@ class ConnectWizard(QDialog):
         self.scan_fields_cache = fields
 
         def job(progress_emit):
-            if self.mode == "B":
-                def cb(stage, line):
-                    progress_emit((stage, line))
-                scan = demo_scan(fields["host"], scenario="helsinki_drift", progress=cb, slow=True)
-                scan["domain"] = self.panel_url_edit.text().strip().replace("https://", "").split("/")[0]
-                scan["panel_url"] = self.panel_url_edit.text().strip()
-                scan["cert"]["subject"] = scan["domain"]
-                return scan
-            if fields.get("demo"):
-                def cb(stage, line):
-                    progress_emit((stage, line))
-                return demo_scan(fields["host"], scenario="frankfurt", progress=cb, slow=True)
             return self.core.scan_with_fields(fields, progress=lambda stage, line: progress_emit((stage, line)))
 
         self._scan_log_stage("ssh", active=True)
@@ -1104,7 +933,7 @@ class ConnectWizard(QDialog):
         elif code == "readonly":
             self.mode_banner.set_tone("info")
             self.mode_banner.set_title("Только мониторинг")
-            self.mode_banner.set_text("Можно пересканировать сервер и смотреть данные. Обновление, установка, удаление и изменение протоколов будут недоступны, пока режим не переключён на «Управлять как есть».")
+            self.mode_banner.set_text("Можно пересканировать сервер и смотреть данные. Обновление, установка и удаление панели будут недоступны, пока режим не переключён на «Управлять как есть». Протоколы, пользователи и подписки в любом режиме изменяются только в веб-панели WPP.")
             self.mode_banner.setVisible(True)
         elif code == "update":
             self.mode_banner.set_tone("warn")
@@ -1149,18 +978,11 @@ class ConnectWizard(QDialog):
             self.save_error.setVisible(True)
             return
         items = tuple(code for code, check in self.import_checks.items() if check.isChecked())
-        if self.mode == "C" and not self.scan.get("protocols") and not items:
-            pass
         payload = {**fields}
-        if self.mode == "B" and self.b_demo.isChecked():
-            payload["name"] = "Демо · импорт из панели"
         mode = "monitor" if self.management_intent == "readonly" else "manage"
         try:
             server_id = self.core.connect_existing(
-                payload, self.scan, management_mode=mode, import_items=items,
-                panel_login=self.panel_login_edit.text().strip() if self.mode == "B" else "",
-                panel_password=self.panel_password_edit.text() if self.mode == "B" else "",
-                tag="existing,imported",
+                payload, self.scan, management_mode=mode, import_items=items, tag="existing,imported",
             )
         except Exception as exc:  # noqa: BLE001
             self.save_error.set_title("Не удалось сохранить сервер")
@@ -1184,7 +1006,6 @@ class ConnectWizard(QDialog):
             "install.sh не запускался, конфигурация на сервере не изменялась."
         )
         clear_layout(self.done_layout)
-        from .widgets import Divider
         for key, value in (
             ("Сервер", f"{server.get('name', '—')} · {server.get('host', '—')}"),
             ("WPP", scan.get("wpp_version") or "не найдена"),
@@ -1195,7 +1016,7 @@ class ConnectWizard(QDialog):
                 "reinstall": "Управлять как есть · переустановка — отдельным подтверждением",
             }.get(self.management_intent, "Управлять как есть")),
             ("Импортировано", f"протоколов: {len(self.core.db.protocols(self.server_id))} · пользователей: {len(self.core.db.users(self.server_id))} · подписок: {len(self.core.db.subscriptions(self.server_id))}"),
-            ("Данные входа", "сохранены в защищённом хранилище ОС" if not server.get("demo") else "демо-стенд: реальные секреты не используются"),
+            ("Данные входа", "сохранены в защищённом хранилище ОС"),
         ):
             row = QHBoxLayout()
             row.addWidget(label(key, "muted"))
@@ -1268,7 +1089,6 @@ class ConnectWizard(QDialog):
             self.next_button.setEnabled(self.connection_ok and not self._busy)
             self.next_button.setIconSize(QSize(16, 16))
             self.check_button.setVisible(self.step == 0)
-            self.fill_demo_button.setVisible(True)
             self.mode_hint.setText("Новый сервер: после проверки откроется мастер установки WPP")
             return
         self.step_label.setText(f"Шаг {self.step + 1} из {len(STEP_NAMES)} · {STEP_NAMES[self.step]}")
@@ -1279,8 +1099,6 @@ class ConnectWizard(QDialog):
             self.next_button.setIcon(QIcon())
             if self.mode == "A":
                 self.next_button.setEnabled(self.connection_ok and not self._busy)
-            elif self.mode == "B":
-                self.next_button.setEnabled(self.panel_ok and not self._busy)
             else:
                 self.next_button.setEnabled(not self._busy)
         elif self.step == 1:
@@ -1298,8 +1116,7 @@ class ConnectWizard(QDialog):
             self.next_button.setEnabled(enabled and not self._busy)
         self.next_button.setIconSize(QSize(16, 16))
         # Кнопка проверки видна только на шаге 0
-        self.check_button.setVisible(self.step == 0 and self.mode != "B")
-        self.fill_demo_button.setVisible(self.step == 0)
+        self.check_button.setVisible(self.step == 0 and self.mode == "A")
         self.scan_progress.setVisible(self.step == 1)
         # На шаге 3 и 4 скрытые элементы не мешают
 
@@ -1339,11 +1156,6 @@ class ConnectWizard(QDialog):
                     self._apply_manual_silent()
                 self._go_step(2)
                 return
-            if self.mode == "B":
-                if not self.panel_ok:
-                    self._check_panel()
-                    if not self.panel_ok:
-                        return
             self._go_step(1)
             self._start_scan()
         elif self.step == 1:
@@ -1367,8 +1179,7 @@ class ConnectWizard(QDialog):
             server_id = self.core.create_server(
                 name=fields["name"] or fields["host"], host=fields["host"], ssh_port=fields["ssh_port"],
                 ssh_user=fields["ssh_user"], auth_type=fields["auth_type"], password=fields["password"],
-                key_path=fields["key_path"], passphrase=fields["passphrase"], demo=bool(fields["demo"]),
-                kind="new", status="online", tags="new",
+                key_path=fields["key_path"], passphrase=fields["passphrase"], kind="new", status="online", tags="new",
             )
         except Exception as exc:  # noqa: BLE001
             MessageDialog(self, "Не удалось добавить VPS", str(exc), tone="danger").exec()

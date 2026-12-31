@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-import math
 from typing import Iterable, Sequence
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QAbstractButton, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QPlainTextEdit, QPushButton, QSizePolicy, QTableWidget, QVBoxLayout,
-    QWidget, QLayout, QSpacerItem,
+    QAbstractButton, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QPlainTextEdit, QPushButton, QSizePolicy, QTableWidget, QVBoxLayout, QWidget,
+    QLayout,
 )
 
 from .icons import icon, icon_label_pixmap
-from .theme import palette, set_theme
+from .theme import palette
 
 
 def repolish(widget: QWidget) -> None:

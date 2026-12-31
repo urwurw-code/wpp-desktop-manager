@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "WPP Desktop Manager"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 APP_ORG = "WPP Desktop"
 
 REPO_OWNER = "POLESNIESOVETI12"
@@ -25,8 +25,9 @@ INSTALL_URL = f"{RAW_BASE}/main/install.sh"
 UPDATE_BIN = "/usr/local/sbin/web-panel-proxy-update"
 UNINSTALL_BIN = "/usr/local/sbin/web-panel-proxy-uninstall"
 
-DEMO_LATEST = "v3.0.3"
-DEMO_DOMAIN = "demo.wpp.example"
+# Последний известный стабильный релиз WPP; используется только как стартовый
+# кэш, пока GitHub Releases недоступен.
+FALLBACK_LATEST = "v3.0.3"
 
 # Кэш релизов используется, если GitHub недоступен. Это реальные публичные
 # релизы проекта на момент сборки; в рабочей сети список обновляется по API.

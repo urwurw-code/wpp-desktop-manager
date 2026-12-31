@@ -10,11 +10,10 @@ from datetime import datetime
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLineEdit, QPlainTextEdit,
-    QProgressBar, QRadioButton, QScrollArea, QSizePolicy, QStackedWidget, QTextEdit,
-    QVBoxLayout, QWidget,
+    QProgressBar, QRadioButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from ..config import EMAIL_RE, PROTOCOLS_BY_NAME, REPO_NAME, REPO_OWNER, install_command, is_newer, is_stable_tag, version_key
+from ..config import REPO_NAME, REPO_OWNER, install_command, is_stable_tag, version_key
 from ..dialogs import ConfirmDialog, MessageDialog
 from ..security import (
     ValidationError, generate_password, validate_domain, validate_email, validate_host,
@@ -23,8 +22,8 @@ from ..security import (
 from ..servermap import _open_panel
 from ..theme import palette
 from ..widgets import (
-    Badge, Banner, Card, CollapsibleLog, IconTile, LiveLog, PageHeader, StepIndicator, button,
-    clear_layout, label, repolish,
+    Badge, Banner, Card, CollapsibleLog, IconTile, PageHeader, StepIndicator, button, clear_layout,
+    label,
 )
 from ..workers import FunctionWorker
 from .base import BasePage
@@ -187,8 +186,6 @@ class InstallPage(BasePage):
             self.server_radios[server["id"]] = radio
             badges = []
             badges.append(Badge("Существующий", "violet") if server.get("kind") == "existing" else Badge("Новый", "info"))
-            if server.get("demo"):
-                badges.append(Badge("ДЕМО", "neutral"))
             if server.get("wpp_version"):
                 badges.append(Badge("WPP " + server["wpp_version"], "info"))
             else:
@@ -465,7 +462,7 @@ class InstallPage(BasePage):
         worker.start()
 
     def _releases_loaded(self, result: dict) -> None:
-        cache = self.core.cached_releases()
+        self.core.cached_releases()
         self._populate_releases()
         if result.get("error"):
             self.release_status.setText("GitHub недоступен — показан кэш релизов")
@@ -805,6 +802,9 @@ class InstallPage(BasePage):
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addStretch(1)
+        rescan = button("Пересканировать сервер", icon_name="refresh", variant="secondary")
+        rescan.clicked.connect(lambda: self.ctx.navigate.emit("servers", {"scan": (self.result or {}).get("server_id", "")}))
+        row.addWidget(rescan)
         again = button("Новая установка", icon_name="plus", variant="secondary")
         again.clicked.connect(lambda: self.reset_flow({}))
         row.addWidget(again)
@@ -1048,13 +1048,9 @@ class InstallPage(BasePage):
             # после ошибки кнопка возвращает к параметрам
             self._go_step(2)
             return
-        params = self._install_params
-        server = params.get("server") or {}
         message = (
             "Остановить отображение установки? Удалённая команда уже выполняется на VPS и может продолжиться после закрытия мастера. "
             "Если установка завершится, результат не будет автоматически применён в приложении — пересканируйте сервер позже."
-            if not server.get("demo") else
-            "Прервать демонстрационную установку? Действие будет отменено до завершения."
         )
         if not self.confirm("Отменить установку?", message, confirm_text="Отменить установку", cancel_text="Продолжить установку", tone="warn", icon_name="alert"):
             return
@@ -1083,7 +1079,6 @@ class InstallPage(BasePage):
         self._running = False
         self._cancel_reason = ""
         server = self.core.server(result.get("server_id", "")) or {}
-        params = self._install_params
         self.done_subtitle.setText(
             f"WPP {result.get('version')} установлена на «{server.get('name', '—')}». "
             "Данные входа сохранены в защищённом хранилище ОС; пароль не показывается в журнале."

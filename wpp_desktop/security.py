@@ -5,12 +5,9 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
-import hmac
-import json
 import os
 import re
 import secrets
-import string
 import sys
 from pathlib import Path
 from typing import Any
@@ -252,21 +249,24 @@ class SecretStore:
 
         old_mode, old_key = self.mode, self._password_key
         try:
-            if new_password is None:
-                self.mode = "system"
-                self._password_key = None
-                self.db.set_setting("master_password", "0")
-                self.db.execute("DELETE FROM settings WHERE key IN ('master_salt','master_verifier')")
-            else:
-                salt = os.urandom(16)
-                key = _derive_password_key(new_password, salt)
-                self.mode = "password"
-                self._password_key = key
-                verifier = self._seal_with_password(b"wpp-master-verifier")
-                self.db.set_setting("master_salt", salt.hex())
-                self.db.set_setting("master_verifier", base64.b64encode(verifier).decode("ascii"))
-                self.db.set_setting("master_password", "1")
+            # Настройки, режим и все blob'ы меняются одной транзакцией: при
+            # ошибке не останется ни новых настроек без секретов, ни секретов
+            # с ключом, который потерян.
             with self.db.transaction():
+                if new_password is None:
+                    self.mode = "system"
+                    self._password_key = None
+                    self.db.set_setting("master_password", "0")
+                    self.db.execute("DELETE FROM settings WHERE key IN ('master_salt','master_verifier')")
+                else:
+                    salt = os.urandom(16)
+                    key = _derive_password_key(new_password, salt)
+                    self.mode = "password"
+                    self._password_key = key
+                    verifier = self._seal_with_password(b"wpp-master-verifier")
+                    self.db.set_setting("master_salt", salt.hex())
+                    self.db.set_setting("master_verifier", base64.b64encode(verifier).decode("ascii"))
+                    self.db.set_setting("master_password", "1")
                 for name, owner_id, value in plain:
                     self.db.execute(
                         "UPDATE secrets SET value = ?, updated_at = ? WHERE name = ? AND owner_id = ?",

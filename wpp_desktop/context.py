@@ -19,9 +19,9 @@ class AppContext(QObject):
     open_panel_requested = Signal(str)
     lock_requested = Signal()
 
-    def __init__(self, data_dir: str | Path | None = None, *, seed: bool = True, connect_events: bool = True):
+    def __init__(self, data_dir: str | Path | None = None, *, connect_events: bool = True):
         super().__init__()
-        self.core = Core(data_dir, seed=seed)
+        self.core = Core(data_dir)
         if connect_events:
             self.core.event_callback = self._on_core_event
         set_language(self.core.setting("language", "ru"))
@@ -38,4 +38,3 @@ class AppContext(QObject):
             self.core.db.close()
         except Exception:
             pass
-

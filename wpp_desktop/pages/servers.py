@@ -3,30 +3,27 @@
 from __future__ import annotations
 
 import json
-import os
 import shlex
 import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QHeaderView, QMenu, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QFileDialog, QFrame, QHBoxLayout, QHeaderView, QMenu, QTableWidget, QVBoxLayout,
+    QWidget,
 )
 
-from ..config import update_command
-from ..dialogs import ConfirmDialog, MessageDialog, OperationDialog
+from ..dialogs import OperationDialog
 from ..icons import icon
 from ..security import safe_filename
 from ..servermap import ServerMapDialog, _open_panel
 from ..theme import palette
 from ..widgets import (
-    Badge, Banner, Card, EmptyState, FlowLayout, IconTile, PageHeader, SearchField, button,
-    format_date_short, icon_button, label, setup_table, clear_layout,
+    Badge, Card, EmptyState, IconTile, PageHeader, SearchField, button, format_date_short, icon_button,
+    label, setup_table, clear_layout,
 )
-from ..workers import FunctionWorker
 from .base import BasePage
 
 
@@ -200,7 +197,7 @@ class ServersPage(BasePage):
 
     def _fill_row(self, row: int, server: dict) -> None:
         sid = server["id"]
-        p = palette()
+        palette()
         # VPS
         vps = QWidget()
         hl = QHBoxLayout(vps)
@@ -224,7 +221,7 @@ class ServersPage(BasePage):
         tl.setContentsMargins(4, 2, 4, 2)
         tl.setSpacing(3)
         tl.addWidget(Badge("Существующий" if server.get("kind") == "existing" else "Новый", "violet" if server.get("kind") == "existing" else "info"), 0, Qt.AlignmentFlag.AlignLeft)
-        tl.addWidget(label("демо-стенд" if server.get("demo") else "реальный VPS", "small"), 0, Qt.AlignmentFlag.AlignLeft)
+        tl.addWidget(label("SSH-доступ", "small"), 0, Qt.AlignmentFlag.AlignLeft)
         self.table.setCellWidget(row, 1, typ)
 
         # Статус
@@ -415,13 +412,6 @@ class ServersPage(BasePage):
     def _open_terminal(self, server_id: str) -> None:
         server = self.core.server(server_id)
         if not server:
-            return
-        if server.get("demo"):
-            self.message(
-                "Демо-стенд", "У демо-сервера нет реального SSH-подключения. В рабочем режиме здесь откроется терминал с командой:\n\n"
-                f"ssh -p {server.get('ssh_port', 22)} {server.get('ssh_user', 'root')}@{server['host']}",
-                tone="info", icon_name="terminal",
-            )
             return
         command = ["ssh", "-p", str(server.get("ssh_port", 22)), f"{server.get('ssh_user', 'root')}@{server['host']}"]
         try:

@@ -15,13 +15,12 @@ import re
 import urllib.request
 from typing import Any
 
-from .config import PROTOCOLS_BY_CODE, is_newer, is_stable_tag, normalize_tag, update_command
+from .config import PROTOCOLS_BY_CODE, is_stable_tag, normalize_tag, update_command
 
 AI_TOOLS = {
     "open_connect_wizard", "open_install_wizard", "scan_server", "drift_report",
-    "analyze_protocol", "configure_protocol", "create_user", "create_subscription",
-    "backup", "update_panel", "rollback_panel", "uninstall_panel", "unlink_server",
-    "open_panel", "set_domain",
+    "analyze_protocol", "backup", "update_panel", "rollback_panel",
+    "uninstall_panel", "unlink_server", "open_panel",
 }
 DESTRUCTIVE_TOOLS = {"update_panel", "rollback_panel", "uninstall_panel", "unlink_server"}
 PRE_BACKUP_TOOLS = {"update_panel", "rollback_panel", "uninstall_panel"}
@@ -41,7 +40,7 @@ PROTOCOL_ALIASES = [
 
 STOP_WORDS = {
     "vps", "vps.", "сервер", "сервера", "сервере", "панель", "панели", "панелью", "main", "edge",
-    "demo", "демо", "резерв", "новый", "новая", "существующий", "действующий", "установленной",
+    "резерв", "новый", "новая", "существующий", "действующий", "установленной",
     "установить", "подключить", "сделай", "бэкап", "удали", "обнови", "тест", "test",
 }
 
@@ -124,11 +123,11 @@ def _help_plan(text: str) -> dict:
         "• «Подключи существующий VPS 203.0.113.42, там уже стоит панель»\n"
         "• «Проверь, не сломалось ли что-то на сервере»\n"
         "• «Обнови панель до v3.0.3» или «Сделай бэкап»\n"
-        "• «Настрой Hysteria2 на 443/udp и создай пользователя test с лимитом 50 ГБ»\n"
         "• «Почему не работает AmneziaWG?»\n"
         "• «Сделай бэкап и удали панель с VPS №2»\n"
         "• «Установи панель на 203.0.113.50 с доменом panel.example.com»\n"
-        "• «Импортируй пользователей с панели https://panel.example.com»\n\n"
+        "• «Открой панель на Франкфурте»\n\n"
+        "Протоколы, пользователи, подписки и домен изменяются в веб-панели WPP — для этого я открою её в браузере. "
         "Перед выполнением я покажу план. Удаление, обновление и отвязка требуют подтверждения; "
         "перед ними автоматически создаётся резервная копия."
     )
@@ -147,22 +146,31 @@ def build_plan(text: str, core) -> dict:
     tag_match = re.search(r"\bv\d+\.\d+\.\d+\b", low)
     tag = tag_match.group(0) if tag_match else ""
 
-    # --- подключение существующего VPS / импорт из панели ----------------
-    if ("импорт" in low and any(x in low for x in ("панел", "пользовател", "подпис", "нод"))) or (
-        "подключ" in low and any(x in low for x in ("существующ", "действующ", "уже стоит", "уже установлен", "мой vps", "existing"))
-    ) or ("connect" in low and "existing" in low):
-        mode = "B" if ("импорт" in low or _find_url(raw)) else "A"
+    # --- подключение существующего VPS ------------------------------------
+    wants_import = "импорт" in low and any(x in low for x in ("панел", "пользовател", "подпис", "нод"))
+    wants_connect = (
+        ("подключ" in low and any(x in low for x in ("существующ", "действующ", "уже стоит", "уже установлен", "мой vps", "existing")))
+        or ("connect" in low and "existing" in low)
+    )
+    if wants_import or wants_connect:
         url = _find_url(raw)
         wizard_host = host or ""
         steps = [_step(
-            "Открыть мастер подключения" + (" (импорт из панели)" if mode == "B" else " (автообнаружение)"),
-            f"Адрес: {wizard_host or url or 'будет указан в мастере'}. Мастер выполнит только чтение и не запустит install.sh.",
-            "open_connect_wizard", mode=mode, host=wizard_host, panel_url=url,
+            "Открыть мастер подключения (автообнаружение)",
+            f"Адрес: {wizard_host or (url if wants_import else '') or 'будет указан в мастере'}. Мастер выполнит только чтение по SSH и не запустит install.sh.",
+            "open_connect_wizard", mode="A", host=wizard_host,
         )]
-        reply = (
-            "Открою мастер «Подключить действующий VPS». Он проверит SSH, найдёт WPP, покажет карту сервера "
-            "и предложит режим «Управлять как есть». По умолчанию панель не переустанавливается и конфиги не перезаписываются."
-        )
+        if wants_import:
+            reply = (
+                "Прямой импорт пользователей, подписок и нод из веб-панели WPP не поддерживается: у панели нет полного API, "
+                "а подключаться к ней по паролю администратора приложение не будет. "
+                "Открою мастер подключения по SSH: он прочитает установленную панель на сервере и импортирует доступные данные."
+            )
+        else:
+            reply = (
+                "Открою мастер «Подключить действующий VPS». Он проверит SSH, найдёт WPP, покажет карту сервера "
+                "и предложит режим «Управлять как есть». По умолчанию панель не переустанавливается и конфиги не перезаписываются."
+            )
         return _plan(reply, "Подключение существующего VPS", steps, server=server, intent="connect_existing")
 
     # --- установка (только мастер, без автоматического запуска) ----------
@@ -279,73 +287,24 @@ def build_plan(text: str, core) -> dict:
             "Проверка состояния и дрейфа", steps, server=server, intent="drift",
         )
 
-    # --- настройка протокола и создание пользователя ----------------------
-    wants_protocol_change = protocol and any(x in low for x in ("настро", "включ", "выключ", "отключ", "измени", "поставь", "configure", "enable", "disable"))
-    if wants_protocol_change:
+    # --- протоколы, пользователи, подписки: только веб-панель --------------
+    wants_protocol_change = bool(protocol) and any(
+        x in low for x in ("настро", "включ", "выключ", "отключ", "измени", "поставь", "configure", "enable", "disable")
+    )
+    wants_user = any(x in low for x in ("создай пользовател", "добавь пользовател", "new user", "create user")) and "пользовател" in low
+    wants_subscription = any(x in low for x in ("создай подписк", "новая подписк", "create subscription"))
+    if wants_protocol_change or wants_user or wants_subscription:
         if not server:
-            return _plan("Не нашёл сервер для настройки протокола.", "Настройка протокола", [], intent="configure_protocol")
-        enabled = not any(x in low for x in ("выключ", "отключ", "disable", "убери"))
-        port = None
-        m = re.search(r"\b(\d{2,5})\s*/\s*(tcp|udp)\b", low)
-        if m:
-            port = int(m.group(1))
-            transport = m.group(2)
-        else:
-            m = re.search(r"(?:порт|port)\s+(\d{2,5})", low)
-            port = int(m.group(1)) if m else None
-            transport = None
-        spec = PROTOCOLS_BY_CODE[protocol]
-        steps = [
-            _step(
-                f"{'Включить' if enabled else 'Выключить'} {spec['name']}",
-                f"Протокол {spec['name']}" + (f", порт {port}/{transport or spec['transport']}" if port else ", порт по умолчанию") + ". Демо-стенд: изменение применяется локально.",
-                "configure_protocol", server_id=server["id"], code=protocol, enabled=enabled, port=port, transport=transport,
-            )
-        ]
-        reply = f"Настрою {spec['name']} на «{server['name']}»."
-        if protocol not in ("vless_xhttp", "vless_reality", "hysteria2") and server.get("demo"):
-            pass
-        m_user = re.search(r"пользовател\w*\s+([A-Za-zА-Яа-яЁё0-9_.-]{2,40})", raw, re.I)
-        if m_user and enabled:
-            m_limit = re.search(r"лимит\w*\s+(\d+(?:[.,]\d+)?)\s*(?:гб|gb|гиг)", raw, re.I)
-            limit = float(m_limit.group(1).replace(",", ".")) if m_limit else 0.0
-            user_name = m_user.group(1)
-            steps.append(_step(
-                f"Создать пользователя {user_name}",
-                f"Протокол {spec['name']}, лимит {limit:g} ГБ" + (", без лимита" if limit == 0 else "") + ".",
-                "create_user", server_id=server["id"], name=user_name, protocol_code=protocol, limit_gb=limit,
-            ))
-            reply += f" Затем создам пользователя {user_name} с лимитом {limit:g} ГБ и сгенерирую ссылку/QR."
-        if not server.get("demo"):
-            reply += " На реальном VPS эти изменения выполняются в веб-панели WPP; при необходимости я открою её."
-        return _plan(reply, "Настройка протокола", steps, server=server, intent="configure_protocol")
-
-    # --- создание пользователя без протокола в команде --------------------
-    if any(x in low for x in ("создай пользовател", "добавь пользовател", "new user", "create user")) and any(x in low for x in ("пользовател", "user")):
-        if not server:
-            return _plan("Не нашёл сервер, на котором нужно создать пользователя.", "Новый пользователь", [], intent="create_user")
-        m_user = re.search(r"пользовател\w*\s+([A-Za-zА-Яа-яЁё0-9_.-]{2,40})", raw, re.I)
-        user_name = m_user.group(1) if m_user else "new-user"
-        m_limit = re.search(r"лимит\w*\s+(\d+(?:[.,]\d+)?)\s*(?:гб|gb|гиг)", raw, re.I)
-        limit = float(m_limit.group(1).replace(",", ".")) if m_limit else 0.0
-        code = protocol
-        if not code:
-            enabled = [p for p in core.db.protocols(server["id"]) if p.get("enabled")]
-            code = "vless_xhttp" if any(p["code"] == "vless_xhttp" for p in enabled) else (enabled[0]["code"] if enabled else "vless_xhttp")
-        steps = [_step(f"Создать пользователя {user_name}", f"{PROTOCOLS_BY_CODE[code]['name']}, лимит {limit:g} ГБ.", "create_user", server_id=server["id"], name=user_name, protocol_code=code, limit_gb=limit)]
-        return _plan(
-            f"Создам пользователя «{user_name}» на «{server['name']}» ({PROTOCOLS_BY_CODE[code]['name']}, лимит {limit:g} ГБ). После выполнения вы получите ссылку, QR и конфигурацию.",
-            "Новый пользователь", steps, server=server, intent="create_user",
+            return _plan("Сначала добавьте или подключите VPS — тогда я помогу открыть его панель.", "Веб-панель WPP", [], intent="open_panel")
+        if not server.get("wpp_installed"):
+            return _plan(f"На сервере «{server['name']}» панель WPP не установлена. Сначала установите её через мастер установки.", "Веб-панель WPP", [], server=server, intent="open_panel")
+        steps = [_step("Открыть веб-панель WPP", server.get("panel_url") or f"https://{server['host']}", "open_panel", server_id=server["id"])]
+        reply = (
+            "Протоколы, пользователи и подписки на реальном VPS изменяются в веб-панели WPP: полного API для этих операций у приложения нет, "
+            "поэтому я не буду имитировать изменения локально. Открою панель в браузере. "
+            "После изменений пересканируйте сервер, чтобы обновить локальную карту."
         )
-
-    # --- подписка ----------------------------------------------------------
-    if any(x in low for x in ("создай подписк", "новая подписк", "create subscription")):
-        if not server:
-            return _plan("Не нашёл сервер для создания подписки.", "Новая подписка", [], intent="create_subscription")
-        m_name = re.search(r"подписк\w*\s+(?:для\s+|на\s+)?[«\"']?([A-Za-zА-Яа-яЁё0-9 _. -]{2,40})", raw, re.I)
-        name = (m_name.group(1).strip() if m_name else "Новая подписка")[:60]
-        steps = [_step(f"Создать подписку «{name}»", "VLESS XHTTP + Hysteria2, лимит устройств 2. Ссылка будет показана после создания.", "create_subscription", server_id=server["id"], name=name, max_devices=2, protocols=["vless_xhttp", "hysteria2"])]
-        return _plan(f"Создам подписку «{name}» на «{server['name']}» и покажу ссылку.", "Новая подписка", steps, server=server, intent="create_subscription")
+        return _plan(reply, "Изменение через веб-панель WPP", steps, server=server, intent="open_panel")
 
     # --- только бэкап ------------------------------------------------------
     if any(x in low for x in ("бэкап", "backup", "резервн")):
@@ -359,13 +318,13 @@ def build_plan(text: str, core) -> dict:
     # --- домен -------------------------------------------------------------
     if any(x in low for x in ("привяжи домен", "смени домен", "установи домен", "домен панели")) and any(x in low for x in ("привяж", "смен", "установ", "подключ", "domain")):
         if not server:
-            return _plan("Не нашёл сервер для привязки домена.", "Домен панели", [], intent="set_domain")
-        domains = re.findall(r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b", low)
-        domain = next((d for d in domains if d not in (server.get("host", ""), server.get("name", "").lower())), "")
-        if not domain:
-            return _plan("Укажите домен, например: «Привяжи домен panel.example.com к Франкфурту».", "Домен панели", [], server=server, intent="set_domain")
-        steps = [_step("Привязать домен панели", f"{domain}: A-запись должна указывать на {server['host']}, в DNS — «Только DNS».", "set_domain", server_id=server["id"], domain=domain)]
-        return _plan(f"Привяжу домен {domain} к панели на «{server['name']}». Напоминание: A-запись должна указывать на VPS, а проксирование DNS должно быть выключено («Только DNS»).", "Домен панели", steps, server=server, intent="set_domain")
+            return _plan("Не нашёл сервер для привязки домена.", "Домен панели", [], intent="open_panel")
+        steps = [_step("Открыть веб-панель WPP", server.get("panel_url") or f"https://{server['host']}", "open_panel", server_id=server["id"])]
+        reply = (
+            "Домен привязывается в веб-панели WPP в разделе настроек: приложение не меняет DNS и домен на сервере автоматически. "
+            "Открою панель в браузере. Напоминание: A-запись должна указывать на VPS, а проксирование DNS — быть выключено («Только DNS»)."
+        )
+        return _plan(reply, "Домен панели", steps, server=server, intent="open_panel")
 
     # --- открыть панель ----------------------------------------------------
     if any(x in low for x in ("открой панел", "open panel")) and server:
@@ -462,31 +421,28 @@ SYSTEM_PROMPT = """Ты — планировщик действий прилож
 {"reply": "краткое объяснение на русском", "title": "заголовок плана", "requires_confirmation": false, "confirm_label": "Подтвердить", "steps": [{"title": "...", "detail": "...", "tool": "имя_инструмента", "args": {...}}]}
 
 Доступные инструменты и аргументы:
-- open_connect_wizard {mode: "A"|"B"|"C", host?: "...", panel_url?: "..."} — открыть мастер подключения существующего VPS (режим A — автообнаружение, B — импорт из панели, C — вручную).
+- open_connect_wizard {mode: "A"|"C", host?: "..."} — открыть мастер подключения существующего VPS (A — автообнаружение по SSH, C — ручная настройка).
 - open_install_wizard {host?: "...", domain?: "...", tag?: "...", server_id?: "..."} — открыть мастер установки. Никогда не запускай установку как инструмент.
 - scan_server {server_id} — пересканировать VPS (только чтение).
 - drift_report {server_id} — отчёт о расхождениях после сканирования.
 - analyze_protocol {server_id, code} — диагностика протокола (vless_xhttp, vless_reality, hysteria2, awg20, awg31, naive, mieru, mtproto, tg_web, openflux).
-- configure_protocol {server_id, code, enabled: bool, port?: int, transport?: "tcp"|"udp"}.
-- create_user {server_id, name, protocol_code, limit_gb}.
-- create_subscription {server_id, name, max_devices, protocols}.
 - backup {server_id, kind: "manual"|"pre_update"|"pre_uninstall"}.
 - update_panel {server_id, tag: "vX.Y.Z"}.
 - rollback_panel {server_id, tag: "vX.Y.Z"}.
 - uninstall_panel {server_id}.
 - unlink_server {server_id}.
-- open_panel {server_id}.
-- set_domain {server_id, domain}.
+- open_panel {server_id} — открыть веб-панель WPP в браузере.
 
 Правила:
 1. Используй только server_id из списка ниже. Не выдумывай id, адреса и версии.
 2. Для update_panel, rollback_panel и uninstall_panel всегда ставь первым шагом backup; в requires_confirmation=true.
 3. Никогда не планируй переустановку существующего VPS без явной просьбы пользователя. Если просят установить панель на VPS, где она уже есть, открой мастер установки и предупреди.
-4. Для управления протоколами/пользователями на реальном (не demo) VPS предупреди в reply, что изменения выполняются в веб-панели; всё равно можешь предложить шаг.
-5. Не выводи пароли, ключи, токены, ссылки подключений. Не придумывай shell-команды.
-6. Если запрос не про WPP/VPS, верни steps=[] и короткий полезный ответ.
-7. В reply не обещай, что действие уже выполнено: сначала показывается план и запрашивается подтверждение.
-8. Отвечай на языке пользователя (по умолчанию русский)."""
+4. Протоколы, пользователи, подписки и домен на реальном VPS изменяются только в веб-панели WPP. Для таких запросов не выдумывай инструменты изменения: предложи шаг open_panel и объясни в reply, что действие нужно выполнить в панели, а затем при желании пересканировать сервер.
+5. Прямой импорт данных из веб-панели не поддерживается — предлагай подключение по SSH (режим A мастера).
+6. Не выводи пароли, ключи, токены, ссылки подключений. Не придумывай shell-команды.
+7. Если запрос не про WPP/VPS, верни steps=[] и короткий полезный ответ.
+8. В reply не обещай, что действие уже выполнено: сначала показывается план и запрашивается подтверждение.
+9. Отвечай на языке пользователя (по умолчанию русский)."""
 
 
 def _context_for_llm(core) -> str:
@@ -495,7 +451,7 @@ def _context_for_llm(core) -> str:
         lines.append(
             f"{item['index']}. id={item['id']}; имя={item['name']}; host={item['host']}; "
             f"тип={'существующий' if item['kind'] == 'existing' else 'новый'}; статус={item['status']}; "
-            f"WPP={item['version'] or 'не установлена'}; домен={item['domain'] or '—'}; demo={item['demo']}; пользователей={item['users']}"
+            f"WPP={item['version'] or 'не установлена'}; домен={item['domain'] or '—'}; пользователей={item['users']}"
         )
     if len(lines) == 1:
         lines.append("(серверов пока нет)")
@@ -572,7 +528,7 @@ def sanitize_llm_plan(plan: dict, core) -> dict | None:
         if not isinstance(raw, dict):
             continue
         tool = str(raw.get("tool", ""))
-        if tool not in AI_TOOLS or tool in ("update_panel", "rollback_panel", "uninstall_panel") and False:
+        if tool not in AI_TOOLS:
             continue
         args_in = raw.get("args") if isinstance(raw.get("args"), dict) else {}
         args: dict[str, Any] = {}
@@ -586,10 +542,8 @@ def sanitize_llm_plan(plan: dict, core) -> dict | None:
             pass
         elif tool == "open_connect_wizard":
             mode = str(args_in.get("mode", "A")).upper()
-            args["mode"] = mode if mode in ("A", "B", "C") else "A"
+            args["mode"] = mode if mode in ("A", "C") else "A"
             args["host"] = str(args_in.get("host", ""))[:253]
-            url = str(args_in.get("panel_url", ""))
-            args["panel_url"] = url if url.startswith(("http://", "https://")) else ""
         elif tool == "open_install_wizard":
             args["host"] = str(args_in.get("host", ""))[:253]
             args["domain"] = str(args_in.get("domain", ""))[:253]
@@ -601,36 +555,6 @@ def sanitize_llm_plan(plan: dict, core) -> dict | None:
             if code not in PROTOCOLS_BY_CODE:
                 continue
             args["code"] = code
-        elif tool == "configure_protocol":
-            code = str(args_in.get("code", ""))
-            if code not in PROTOCOLS_BY_CODE:
-                continue
-            args["code"] = code
-            args["enabled"] = bool(args_in.get("enabled", True))
-            try:
-                args["port"] = int(args_in.get("port")) if args_in.get("port") not in (None, "") else None
-            except (TypeError, ValueError):
-                args["port"] = None
-            transport = str(args_in.get("transport") or "").lower()
-            args["transport"] = transport if transport in ("tcp", "udp") else None
-        elif tool == "create_user":
-            args["name"] = str(args_in.get("name", ""))[:40]
-            code = str(args_in.get("protocol_code", "vless_xhttp"))
-            args["protocol_code"] = code if code in PROTOCOLS_BY_CODE else "vless_xhttp"
-            try:
-                args["limit_gb"] = max(0.0, min(100000.0, float(args_in.get("limit_gb", 0) or 0)))
-            except (TypeError, ValueError):
-                args["limit_gb"] = 0.0
-            if len(args["name"]) < 2:
-                continue
-        elif tool == "create_subscription":
-            args["name"] = str(args_in.get("name", "Новая подписка"))[:60]
-            try:
-                args["max_devices"] = max(0, min(20, int(args_in.get("max_devices", 2))))
-            except (TypeError, ValueError):
-                args["max_devices"] = 2
-            protos = args_in.get("protocols") if isinstance(args_in.get("protocols"), list) else ["vless_xhttp", "hysteria2"]
-            args["protocols"] = [p for p in protos if p in PROTOCOLS_BY_CODE] or ["vless_xhttp"]
         elif tool == "backup":
             kind = str(args_in.get("kind", "manual"))
             args["kind"] = kind if kind in ("manual", "pre_update", "pre_uninstall") else "manual"
@@ -639,11 +563,6 @@ def sanitize_llm_plan(plan: dict, core) -> dict | None:
             if not is_stable_tag(candidate):
                 continue
             args["tag"] = candidate
-        elif tool == "set_domain":
-            domain = str(args_in.get("domain", "")).lower().strip()
-            if not re.match(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", domain):
-                continue
-            args["domain"] = domain
         steps.append({
             "title": str(raw.get("title") or tool)[:120], "detail": str(raw.get("detail") or "")[:500],
             "tool": tool, "args": args, "status": "pending", "requires_confirmation": False,

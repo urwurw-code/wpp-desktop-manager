@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QDialog, QHBoxLayout, QHeaderView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .config import PROTOCOLS_BY_CODE
@@ -88,7 +86,6 @@ class ServerMapWidget(QWidget):
         root.setExpanded(True)
 
         # ОС и доступ
-        checks = {c.get("id"): c for c in scan.get("checks", [])}
         os_ok = scan.get("arch") == "x86_64" and scan.get("root")
         os_item = self._add(
             root, "ОС и доступ",
@@ -235,7 +232,7 @@ class ServerMapDialog(QDialog):
         col = QVBoxLayout()
         col.setSpacing(2)
         col.addWidget(label(server["name"], "h2"))
-        col.addWidget(label(f"{server['host']} · {server.get('ssh_user', 'root')}@{server['host']}:{server.get('ssh_port', 22)} · {'демо-стенд' if server.get('demo') else 'реальный VPS'}", "muted"))
+        col.addWidget(label(f"{server['host']} · {server.get('ssh_user', 'root')}@{server['host']}:{server.get('ssh_port', 22)}", "muted"))
         head.addLayout(col, 1)
         if server.get("kind") == "existing":
             head.addWidget(Badge("Существующий", "violet"), 0, Qt.AlignmentFlag.AlignTop)
@@ -296,17 +293,6 @@ def _open_panel(parent, ctx, server: dict) -> None:
     if not url:
         MessageDialog(parent, "Адрес панели неизвестен", "Пересканируйте сервер или установите WPP, чтобы получить HTTPS-адрес панели.", tone="warn").exec()
         return
-    if server.get("demo"):
-        dialog = MessageDialog(
-            parent, "Демо-панель недоступна по сети",
-            f"Адрес {url} принадлежит вымышленному домену .example.com и не открывается из браузера.\n\n"
-            "В реальном подключении эта кнопка откроет веб-панель WPP. Сейчас вы можете изучить управление протоколами, пользователями и подписками во вкладке «Панель» — демо-стенд полностью функционален.",
-            tone="info", primary_text="Понятно", secondary_text="Открыть URL всё равно", icon_name="globe",
-        )
-        dialog.exec()
-        if dialog.choice != 1:
-            return
     from PySide6.QtCore import QUrl
     from PySide6.QtGui import QDesktopServices
     QDesktopServices.openUrl(QUrl(url))
-

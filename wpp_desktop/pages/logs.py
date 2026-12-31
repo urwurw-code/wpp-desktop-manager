@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import csv
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, QTimer
+from PySide6.QtCore import QDate
 from PySide6.QtWidgets import (
-    QComboBox, QDateEdit, QFileDialog, QHBoxLayout, QHeaderView, QTableWidget, QVBoxLayout, QWidget,
+    QComboBox, QDateEdit, QFileDialog, QHBoxLayout, QTableWidget, QVBoxLayout, QWidget,
 )
 
 from ..security import redact
-from ..theme import palette
 from ..widgets import (
     Badge, Card, EmptyState, PageHeader, SearchField, button, clear_layout, format_datetime_full,
     label, setup_table,

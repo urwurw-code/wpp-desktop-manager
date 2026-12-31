@@ -9,11 +9,10 @@ from PySide6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from ..icons import icon_label_pixmap
 from ..theme import palette
 from ..widgets import (
-    Badge, Banner, Card, EmptyState, FlowLayout, IconTile, PageHeader, StatCard, button,
-    clear_layout, format_date_short, format_traffic, icon_button, label,
+    Badge, Card, EmptyState, FlowLayout, IconTile, PageHeader, StatCard, button, clear_layout,
+    format_date_short, format_traffic, icon_button, label,
 )
 from .base import BasePage
 
@@ -63,8 +62,6 @@ class DashboardServerCard(QFrame):
             badges_flow.addWidget(Badge("Существующий", "violet"))
         else:
             badges_flow.addWidget(Badge("Новый", "info"))
-        if server.get("demo"):
-            badges_flow.addWidget(Badge("ДЕМО", "neutral"))
         status = server.get("status")
         if status == "online":
             badges_flow.addWidget(Badge("● Онлайн", "success"))
@@ -372,8 +369,7 @@ class DashboardPage(BasePage):
         self.toast("Данные обновлены из локальной базы", "info")
 
     def _diagnostics(self) -> None:
-        servers = [s for s in self.core.servers() if s.get("linked") and s.get("demo") or (
-            s.get("linked") and s.get("status") == "online")]
+        servers = [s for s in self.core.servers() if s.get("linked") and s.get("status") == "online"]
         if not servers:
             self.message("Нет серверов для диагностики", "Сначала добавьте или подключите VPS с установленной WPP.", tone="info")
             return

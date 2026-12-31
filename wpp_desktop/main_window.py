@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton,
-    QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from . import __version__
-from .config import APP_NAME, REPO_URL
+from .config import APP_NAME
 from .dialogs import DisclaimerDialog, UnlockDialog
-from .icons import clear_icon_cache, icon, icon_label_pixmap
+from .icons import clear_icon_cache, icon
 from .pages.assistant import AssistantPage
 from .pages.dashboard import DashboardPage
 from .pages.install import InstallPage
@@ -24,7 +24,7 @@ from .pages.servers import ServersPage
 from .pages.settings import SettingsPage
 from .pages.updates import UpdatesPage
 from .theme import apply_app_palette, build_qss, palette, set_theme
-from .widgets import Badge, IconTile, button, icon_button, label
+from .widgets import IconTile, button, label
 from .wizard_connect import ConnectWizard
 
 
@@ -105,7 +105,7 @@ class MainWindow(QMainWindow):
         if app is not None:
             apply_app_palette(app)
         clear_icon_cache()
-        p = palette()
+        palette()
         old = self.takeCentralWidget()
         if old is not None:
             old.deleteLater()
@@ -240,8 +240,6 @@ class MainWindow(QMainWindow):
         lay.addWidget(label("/", "small"))
         lay.addWidget(self.top_title)
         lay.addStretch(1)
-        if any(s.get("demo") for s in self.core.servers()):
-            lay.addWidget(Badge("ДЕМО-СТЕНД", "neutral"))
         self.top_status = label("● Локальный режим", "small")
         self.top_status.setStyleSheet(f"color: {p['accent']}; font-weight: 600;")
         lay.addWidget(self.top_status)
