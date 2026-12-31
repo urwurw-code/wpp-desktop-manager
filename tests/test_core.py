@@ -160,6 +160,32 @@ def test_new_core_starts_empty(tmp_path):
         core.db.close()
 
 
+def test_frozen_windows_build_keeps_profile_next_to_exe(tmp_path, monkeypatch):
+    import wpp_desktop.config as config
+    legacy = tmp_path / "AppData" / "WPP Desktop Manager"
+    legacy.mkdir(parents=True)
+    (legacy / "wpp-desktop.db").write_bytes(b"legacy-profile")
+    (legacy / "backups").mkdir()
+    (legacy / "backups" / "old.tar.gz").write_bytes(b"backup")
+    exe_dir = tmp_path / "portable"
+    exe_dir.mkdir()
+    exe = exe_dir / "WPP Desktop Manager.exe"
+    exe.write_bytes(b"stub")
+    monkeypatch.setattr(config.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(config.sys, "executable", str(exe))
+    monkeypatch.setattr(config.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "AppData"))
+    monkeypatch.delenv("WPP_DESKTOP_DATA", raising=False)
+
+    assert config.app_data_dir() == exe_dir
+    assert (exe_dir / "wpp-desktop.db").read_bytes() == b"legacy-profile"
+    assert (exe_dir / "backups" / "old.tar.gz").is_file()
+    # Профиль рядом с exe уже есть — миграция его не перезаписывает.
+    (exe_dir / "wpp-desktop.db").write_bytes(b"current-profile")
+    assert config.app_data_dir() == exe_dir
+    assert (exe_dir / "wpp-desktop.db").read_bytes() == b"current-profile"
+
+
 def test_legacy_demo_rows_are_purged_on_startup(tmp_path):
     core = Core(tmp_path / "legacy-profile")
     demo_id = core.create_server(name="Демо", host="203.0.113.77", password="x")

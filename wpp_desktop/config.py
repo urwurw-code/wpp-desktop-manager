@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "WPP Desktop Manager"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 APP_ORG = "WPP Desktop"
 
 REPO_OWNER = "POLESNIESOVETI12"
@@ -207,11 +208,7 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def app_data_dir() -> Path:
-    """Каталог данных. WPP_DESKTOP_DATA позволяет держать профиль рядом с проектом."""
-    override = os.environ.get("WPP_DESKTOP_DATA")
-    if override:
-        return Path(override).expanduser()
+def _system_data_dir() -> Path:
     if sys.platform.startswith("win"):
         base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
         return Path(base) / APP_NAME
@@ -219,6 +216,46 @@ def app_data_dir() -> Path:
         return Path.home() / "Library" / "Application Support" / APP_NAME
     base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
     return Path(base) / "wpp-desktop-manager"
+
+
+def _migrate_system_profile(portable: Path) -> None:
+    """Один раз копирует профиль из AppData рядом с exe новой portable-сборки."""
+    source = _system_data_dir()
+    if source == portable or (portable / "wpp-desktop.db").exists() or not (source / "wpp-desktop.db").is_file():
+        return
+    try:
+        for item in source.iterdir():
+            dest = portable / item.name
+            if item.is_dir():
+                shutil.copytree(item, dest, dirs_exist_ok=True)
+            elif not dest.exists():
+                shutil.copy2(item, dest)
+    except OSError:
+        pass
+
+
+def app_data_dir() -> Path:
+    """Каталог данных.
+
+    Портативная Windows-сборка хранит базу, бэкапы и журналы рядом с exe.
+    Если папка доступна только для чтения, используется системный профиль.
+    WPP_DESKTOP_DATA по-прежнему переопределяет каталог (например, для smoke).
+    """
+    override = os.environ.get("WPP_DESKTOP_DATA")
+    if override:
+        return Path(override).expanduser()
+    if getattr(sys, "frozen", False) and sys.platform.startswith("win"):
+        portable = Path(sys.executable).resolve().parent
+        probe = portable / ".wpp-write-test"
+        try:
+            probe.write_text("ok", encoding="ascii")
+            probe.unlink()
+        except OSError:
+            pass
+        else:
+            _migrate_system_profile(portable)
+            return portable
+    return _system_data_dir()
 
 
 def normalize_tag(tag: str) -> str:
