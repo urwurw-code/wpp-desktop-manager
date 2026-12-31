@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wpp-desktop-manager"
+version = "0.1.0"
+description = "Локальный GUI-центр управления WEB PANEL PROXY на VPS"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6-Essentials>=6.6",
+    "reportlab>=4.0",
+    "Pillow>=10.0",
+]
+
+[project.scripts]
+wpp-desktop = "wpp_desktop.app:run"
+
+[tool.setuptools]
+packages = ["wpp_desktop", "wpp_desktop.pages"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+

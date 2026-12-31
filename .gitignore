@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.wpp-data/
+.smoke-data/
+build/
+/*.spec.bak
+/WPP Desktop Manager.exe
+/dist/
+/dist-old/
+/release/
