@@ -19,6 +19,7 @@ from ..dialogs import EditServerDialog, OperationDialog
 from ..icons import icon
 from ..security import safe_filename
 from ..servermap import ServerMapDialog, _open_panel
+from ..server_admin import ServerAdminDialog
 from ..theme import palette
 from ..widgets import (
     Badge, Card, EmptyState, IconTile, PageHeader, SearchField, button, format_date_short, icon_button,
@@ -339,7 +340,9 @@ class ServersPage(BasePage):
         if installed and linked:
             add("download", "Сделать бэкап", lambda: self.start_backup(server_id, "Резервная копия из контекстного меню"))
         add("updates", "Обновить…", lambda: self.ctx.navigate.emit("updates", {"server_id": server_id}), enabled=installed and linked)
-        add("terminal", "Открыть терминал", lambda: self._open_terminal(server_id), enabled=linked)
+        add("server", "Управление сервером (SSH)…", lambda: self._open_server_admin(server_id, 0), enabled=linked)
+        add("terminal", "Встроенная SSH-консоль…", lambda: self._open_server_admin(server_id, 4), enabled=linked)
+        add("terminal", "Открыть системный терминал", lambda: self._open_terminal(server_id), enabled=linked)
         add("save", "Экспортировать конфиг", lambda: self._export_config(server_id))
         menu.addSeparator()
         if installed:
@@ -357,6 +360,20 @@ class ServersPage(BasePage):
     # ------------------------------------------------------------------
     # Действия
     # ------------------------------------------------------------------
+    def _open_server_admin(self, server_id: str, tab: int = 0) -> None:
+        server = self.core.server(server_id)
+        if not server:
+            return
+        if not self.ensure_ssh_credentials(server_id):
+            return
+        dialog = ServerAdminDialog(self, self.ctx, server, initial_tab=tab)
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+
     def _scan_server(self, server_id: str) -> None:
         server = self.core.server(server_id)
         if not server:

@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import json
 import re
 import shutil
 import threading
+import time
 import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from urllib.parse import urlsplit
 
 from .config import (
     APP_VERSION,
@@ -61,6 +64,25 @@ from .security import (
     validate_username,
 )
 from .ssh import SSHClient, SSHConfig, SSHError, remote_tar_backup_script
+from .ssh_admin import (
+    AdminArgumentError,
+    FILE_WRITE_LIMIT,
+    SERVER_FILE_ROOTS,
+    SERVICE_LIST_COMMAND,
+    build_backup_file_command,
+    build_firewall_action_command,
+    build_list_dir_script,
+    build_logs_command,
+    build_read_file_script,
+    build_service_action_command,
+    build_service_status_command,
+    build_write_file_command,
+    firewall_status_command,
+    normalize_server_path,
+    parse_list_dir_output,
+    parse_read_file_output,
+    parse_services,
+)
 
 Progress = Callable[[str], None] | None
 
@@ -200,6 +222,11 @@ class Core:
                 row[key] = default
         row["has_ssh_password"] = self.secrets.has("ssh_password", row["id"])
         row["has_key_passphrase"] = self.secrets.has("ssh_key_passphrase", row["id"])
+        # Ручной адрес панели имеет приоритет над адресом из последнего сканирования.
+        row["panel_url_auto"] = str(row.get("panel_url", "") or "")
+        manual_panel_url = str(row.get("panel_url_manual", "") or "").strip()
+        if manual_panel_url:
+            row["panel_url"] = manual_panel_url
         tags = [t.strip() for t in (row.get("tags") or "").split(",") if t.strip()]
         row["tag_list"] = tags
         return row
@@ -271,6 +298,7 @@ class Core:
             "kind": "existing" if kind == "existing" else "new", "linked": 1, "status": status,
             "demo": 0, "wpp_installed": int(wpp_installed), "wpp_version": wpp_version,
             "latest_version": self.latest_stable(), "domain": domain, "panel_url": panel_url,
+            "panel_url_manual": "",
             "panel_login": "", "management_mode": management_mode if management_mode in ("manage", "readonly") else "manage",
             "tags": tags, "created_at": now, "updated_at": now,
         }
@@ -337,6 +365,7 @@ class Core:
         tags: str = "",
         environment: str = "production",
         management_mode: str = "manage",
+        panel_url: str | None = None,
     ) -> dict:
         """Редактирует запись VPS: имя, адрес, SSH-доступы, теги и режим.
 
@@ -377,12 +406,59 @@ class Core:
         tags = ",".join(dict.fromkeys(t.strip() for t in (tags or "").split(",") if t.strip()))[:200]
         management_mode = "readonly" if management_mode in ("monitor", "readonly") else "manage"
         host_changed = host != str(server.get("host", "")).lower()
+        old_panel_url = str(server.get("panel_url", "") or "").strip()
+        new_panel_url = ""
+        if panel_url is not None:
+            candidate = (panel_url or "").strip()
+            if candidate:
+                if "://" not in candidate:
+                    candidate = "https://" + candidate
+                parsed = urlsplit(candidate)
+                if (
+                    parsed.scheme not in ("http", "https") or not parsed.netloc
+                    or parsed.username or parsed.password or any(ch.isspace() for ch in candidate)
+                ):
+                    raise OperationError(
+                        "Укажите корректный адрес панели: http(s)://хост/путь или оставьте поле пустым",
+                        code="validation",
+                    )
+                try:
+                    hostname = validate_host(parsed.hostname or "")
+                    _ = parsed.port
+                except (ValidationError, ValueError) as exc:
+                    raise OperationError(
+                        "Укажите корректный адрес панели: http(s)://хост/путь или оставьте поле пустым",
+                        code="validation",
+                    ) from exc
+                try:
+                    ipaddress.ip_address(hostname)
+                except ValueError:
+                    if "." not in hostname:
+                        raise OperationError(
+                            "Укажите корректный адрес панели: http(s)://хост/путь или оставьте поле пустым",
+                            code="validation",
+                        )
+                new_panel_url = candidate.rstrip("/")
         fields: dict[str, Any] = {
             "name": name, "host": host, "ssh_port": ssh_port, "ssh_user": ssh_user,
             "auth_type": auth_type, "key_path": key_path, "tags": tags,
             "environment": environment, "management_mode": management_mode,
         }
+        if panel_url is not None:
+            auto_panel_url = str(server.get("panel_url_auto", "") or "").strip().rstrip("/")
+            if not new_panel_url:
+                fields["panel_url_manual"] = ""
+            elif host_changed:
+                # Старый адрес панели не переносим на новый сервер. Сохраняем
+                # только если пользователь явно указал другой адрес.
+                fields["panel_url_manual"] = "" if new_panel_url == old_panel_url.rstrip("/") else new_panel_url
+            elif new_panel_url == auto_panel_url and not str(server.get("panel_url_manual", "") or "").strip():
+                fields["panel_url_manual"] = ""
+            else:
+                fields["panel_url_manual"] = new_panel_url
         if host_changed:
+            if panel_url is None:
+                fields["panel_url_manual"] = ""
             fields.update({
                 "wpp_installed": 0, "wpp_version": "", "latest_version": self.latest_stable(),
                 "domain": "", "panel_url": "", "panel_login": "", "status": "unknown",
@@ -680,10 +756,10 @@ class Core:
         try:
             client = self._server_command_client(server)
             run_kwargs = {"timeout": timeout, "retries": 1, "stdin_data": script}
-            if request.get("action") == "links":
-                # Ссылки подписки — осознанная выдача секрета в GUI. Обычный
-                # SSH-транспорт маскирует wpp-sub/<token>, поэтому для этого
-                # запроса возвращаем строку без редакции (в журнал она не идёт).
+            if request.get("action") in ("links", "download_backup"):
+                # Ссылки подписки и архив WPP — осознанная выдача секретов в GUI.
+                # Обычный SSH-транспорт маскирует токены, поэтому для этих
+                # запросов возвращаем строку без редакции (в журнал она не идёт).
                 run_kwargs["redact_output"] = False
             output = client.run("python3 -", **run_kwargs)
         except SSHError as exc:
@@ -1035,6 +1111,471 @@ class Core:
             details=f"{connection_name} · {mode}" + (f" · ноды: {', '.join(ids)}" if ids else ""),
             progress=progress,
         )
+
+    # -- дополнительные функции панели -------------------------------------
+    def _panel_rescan(self, server_id: str, progress: Progress = None) -> tuple[bool, str]:
+        server = self.server(server_id)
+        try:
+            _emit(progress, "Обновление локальной карты сервера…")
+            scan = self.scan_server(
+                server_id,
+                progress=(lambda stage, line: _emit(progress, line)) if progress else None,
+            )
+            self.apply_scan(server_id, scan, import_data=True)
+            return True, ""
+        except Exception as exc:  # noqa: BLE001
+            error = redact(str(exc))[:300]
+            self.log(
+                "Не удалось обновить карту после операции панели", "warn", error,
+                server=server, level="warn", silent=True,
+            )
+            return False, error
+
+    def change_panel_password(self, server_id: str, new_password: str, progress: Progress = None) -> dict:
+        password = str(new_password or "")
+        if len(password) < 3 or len(password) > 256:
+            raise OperationError("Пароль панели должен содержать от 3 до 256 символов", code="validation")
+        result = self._panel_write(
+            server_id, "/password", {"a": password},
+            action="пароль панели изменён",
+            details="Пароль администратора WPP обновлён, прежние сессии панели завершены",
+            progress=progress,
+        )
+        # Храним новый пароль только в защищённом локальном хранилище.
+        try:
+            self.secrets.set("panel_password", server_id, password)
+        except Exception:
+            pass
+        return result
+
+    def attach_panel_domain(self, server_id: str, domain: str, progress: Progress = None) -> dict:
+        server = self._require_mutable(server_id, "подключение домена панели")
+        try:
+            domain = validate_host(domain).lower().rstrip(".")
+        except ValidationError as exc:
+            raise OperationError("Укажите корректный домен панели", code="validation") from exc
+        current = str(server.get("domain", "") or "").strip()
+        if current:
+            try:
+                ipaddress.ip_address(current)
+            except ValueError:
+                raise OperationError(
+                    "Панель уже работает на домене; WPP 3.0.3 не поддерживает его смену из этой формы. "
+                    "Откройте веб-панель WPP.",
+                    code="validation",
+                )
+        self._panel_remote(
+            server_id,
+            {"action": "post", "endpoint": "/domain-action", "form": {"domain": domain}},
+            timeout=90,
+        )
+        _emit(progress, f"Домен {domain}: панель запустила подключение")
+        deadline = time.monotonic() + 360
+        job: dict = {}
+        while time.monotonic() < deadline:
+            try:
+                response = self._panel_remote(server_id, {"action": "domain_status"}, timeout=60)
+            except Exception as exc:  # noqa: BLE001
+                raise OperationError(
+                    "Не удалось получить состояние подключения домена: " + str(exc)[:250],
+                    code="panel_failed",
+                ) from exc
+            job = response.get("job") if isinstance(response.get("job"), dict) else {}
+            state = str(job.get("state", ""))
+            message = str(job.get("message", "") or "")
+            if message:
+                _emit(progress, "Домен: " + message)
+            if state == "done":
+                break
+            if state == "error":
+                raise OperationError("Не удалось подключить домен: " + (message or "панель вернула ошибку"))
+            if not state:
+                raise OperationError(
+                    "Панель не сообщила о запуске подключения домена. Проверьте веб-панель WPP.",
+                    code="panel_failed",
+                )
+            time.sleep(2)
+        else:
+            raise OperationError(
+                "Подключение домена всё ещё выполняется. Проверьте панель позже и пересканируйте сервер.",
+                code="timeout",
+            )
+        resynced, refresh_error = self._panel_rescan(server_id, progress)
+        self.log("Домен панели подключён", details=domain, server=server)
+        self.emit("servers")
+        return {"ok": True, "domain": domain, "job": job, "resynced": resynced, "refresh_error": refresh_error}
+
+    def download_panel_backup(self, server_id: str, destination: str | Path, progress: Progress = None) -> dict:
+        server = self._require_panel_readable(server_id)
+        _emit(progress, "Панель WPP формирует резервную копию…")
+        result = self._panel_remote(server_id, {"action": "download_backup"}, progress=progress, timeout=300)
+        try:
+            content = base64.b64decode(result.get("content_b64", "") or "")
+        except Exception as exc:  # noqa: BLE001
+            raise OperationError("Панель вернула повреждённый архив", code="panel_failed") from exc
+        if len(content) < 4 or content[:2] != b"PK":
+            raise OperationError("Панель вернула не ZIP-архив WPP", code="panel_failed")
+        target = Path(destination).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        self.log(
+            "Резервная копия WPP скачана", details=target.name, server=server,
+        )
+        return {"ok": True, "path": str(target), "size": len(content), "filename": result.get("filename", target.name)}
+
+    def _require_panel_readable(self, server_id: str) -> dict:
+        server = self.server(server_id)
+        if not server:
+            raise OperationError("Сервер не найден", code="not_found")
+        if not server.get("linked"):
+            raise OperationError("Сервер отвязан локально", code="unlinked")
+        if not server.get("wpp_installed"):
+            raise OperationError("На сервере не установлена панель WPP", code="not_installed")
+        return server
+
+    def restore_panel_backup(self, server_id: str, source: str | Path, progress: Progress = None) -> dict:
+        server = self._require_mutable(server_id, "восстановление резервной копии WPP")
+        source_path = Path(source).expanduser()
+        try:
+            raw = source_path.read_bytes()
+        except OSError as exc:
+            raise OperationError("Не удалось прочитать файл резервной копии: " + str(exc), code="validation") from exc
+        if not raw or len(raw) > 16 * 1024 * 1024:
+            raise OperationError("Архив пуст или превышает лимит WPP 16 МБ", code="validation")
+        if raw[:2] != b"PK":
+            raise OperationError("Выбранный файл не похож на ZIP-архив WPP", code="validation")
+        _emit(progress, f"Отправка архива {source_path.name} в панель WPP…")
+        result = self._panel_remote(
+            server_id,
+            {"action": "restore_backup", "content_b64": base64.b64encode(raw).decode("ascii")},
+            progress=progress, timeout=600,
+        )
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        resynced, refresh_error = self._panel_rescan(server_id, progress)
+        self.log(
+            "Резервная копия WPP восстановлена",
+            details=f"{source_path.name} · файлов: {data.get('files', data.get('count', '—'))}",
+            server=server,
+        )
+        self.emit("servers")
+        return {"ok": True, "files": data.get("files", data.get("count")),
+                "resynced": resynced, "refresh_error": refresh_error}
+
+    def save_openflux(self, server_id: str, *, url: str, ios_compatible: bool = False,
+                      progress: Progress = None) -> dict:
+        return self._panel_write(
+            server_id, "/openflux",
+            {"operation": "save", "url": (url or "").strip(), "ios_compatible": "1" if ios_compatible else "0"},
+            action="настройки OpenFlux сохранены", details="Документ и совместимость обновлены",
+            progress=progress,
+        )
+
+    def openflux_action(self, server_id: str, operation: str, *, progress: Progress = None) -> dict:
+        if operation not in ("enable", "disable", "rotate"):
+            raise OperationError("Недопустимая операция OpenFlux", code="validation")
+        labels = {"enable": "OpenFlux включён", "disable": "OpenFlux выключен", "rotate": "ключ OpenFlux перевыпущен"}
+        return self._panel_write(
+            server_id, "/openflux", {"operation": operation},
+            action=labels[operation], details="Основной профиль OpenFlux", progress=progress,
+        )
+
+    def save_openflux_profile(self, server_id: str, *, profile_id: str = "", name: str, url: str,
+                              platform: str = "android", transport: str = "yandex",
+                              max_server_token: str = "", max_client_token: str = "",
+                              max_uid: str = "", progress: Progress = None) -> dict:
+        name = (name or "").strip()
+        if not name:
+            raise OperationError("Укажите имя профиля OpenFlux", code="validation")
+        if platform not in ("android", "ios"):
+            raise OperationError("Платформа OpenFlux должна быть android или ios", code="validation")
+        if transport not in ("yandex", "mailru", "telemost", "oneme"):
+            raise OperationError("Неизвестный транспорт OpenFlux", code="validation")
+        form = {
+            "operation": "update" if profile_id else "create", "name": name,
+            "url": (url or "").strip(), "platform": platform, "transport": transport,
+        }
+        if profile_id:
+            form["id"] = profile_id
+        for key, value in (("max_server_token", max_server_token), ("max_client_token", max_client_token),
+                           ("max_uid", max_uid)):
+            if str(value or "").strip():
+                form[key] = str(value).strip()
+        return self._panel_write(
+            server_id, "/openflux-profile", form,
+            action=("профиль OpenFlux создан" if not profile_id else "профиль OpenFlux изменён"),
+            details=name, progress=progress,
+        )
+
+    def openflux_profile_action(self, server_id: str, profile_id: str, operation: str,
+                                progress: Progress = None) -> dict:
+        if not profile_id:
+            raise OperationError("Не выбран профиль OpenFlux", code="validation")
+        if operation not in ("enable", "disable", "rotate", "delete"):
+            raise OperationError("Недопустимая операция профиля OpenFlux", code="validation")
+        labels = {
+            "enable": "профиль OpenFlux включён", "disable": "профиль OpenFlux выключен",
+            "rotate": "ключ профиля OpenFlux перевыпущен", "delete": "профиль OpenFlux удалён",
+        }
+        return self._panel_write(
+            server_id, "/openflux-profile", {"operation": operation, "id": profile_id},
+            action=labels[operation], details=profile_id, progress=progress,
+        )
+
+    def run_cdn_doctor(self, server_id: str, user_id: str, *, repair: bool = False,
+                       progress: Progress = None) -> dict:
+        if not user_id:
+            raise OperationError("Не выбран CDN-пользователь", code="validation")
+        endpoint = "/cdn-doctor-repair" if repair else "/cdn-doctor-run"
+        return self._panel_write(
+            server_id, endpoint, {"id": user_id},
+            action=("CDN восстановление выполнено" if repair else "CDN диагностика выполнена"),
+            details=user_id, progress=progress,
+        )
+
+    def save_routing(self, server_id: str, connection_id: str, operation: str, *,
+                     protocol: str = "vless", flags: Iterable[str] = (),
+                     direct_domains: str = "", proxy_domains: str = "", allowed_ips: str = "",
+                     progress: Progress = None) -> dict:
+        if operation not in ("add-selected", "remove-selected"):
+            raise OperationError("Недопустимая операция маршрутизации", code="validation")
+        if not connection_id:
+            raise OperationError("Не выбрано подключение для маршрутизации", code="validation")
+        form = {"connection_id": connection_id, "operation": operation}
+        if protocol in ("awg20", "awg31"):
+            delta = (allowed_ips or "").strip()
+            if not delta:
+                raise OperationError("Укажите IP-адреса или CIDR для маршрутизации AWG", code="validation")
+            form["allowed_ips_delta"] = delta
+        else:
+            known = {"ru_direct", "private_direct", "captive_direct", "push_proxy",
+                     "youtube_proxy", "block_bittorrent", "split_dns"}
+            chosen = [flag for flag in flags if flag in known]
+            direct = (direct_domains or "").strip()
+            proxy = (proxy_domains or "").strip()
+            if not chosen and not direct and not proxy:
+                raise OperationError("Выберите правило или укажите домены", code="validation")
+            for flag in chosen:
+                form["select_" + flag] = "1"
+            if direct:
+                form["direct_domains_delta"] = direct
+            if proxy:
+                form["proxy_domains_delta"] = proxy
+        return self._panel_write(
+            server_id, "/routing-action", form,
+            action=("маршрутизация добавлена" if operation == "add-selected" else "маршрутизация убрана"),
+            details=connection_id, progress=progress,
+        )
+
+    def restore_node_token(self, server_id: str, node_id: str, connection_token: str,
+                           progress: Progress = None) -> dict:
+        token = (connection_token or "").strip()
+        if not node_id:
+            raise OperationError("Не выбрана нода", code="validation")
+        if not token:
+            raise OperationError("Укажите новый Node API token", code="validation")
+        return self._panel_write(
+            server_id, "/node-action",
+            {"operation": "replace-token", "id": node_id, "connection_token": token},
+            action="токен ноды восстановлен", details=node_id, progress=progress,
+        )
+
+    # ------------------------------------------------------------------
+    # Администрирование VPS по SSH
+    # ------------------------------------------------------------------
+    def _require_server_admin(self, server_id: str, action: str, *, mutate: bool) -> dict:
+        server = self.server(server_id)
+        if not server:
+            raise OperationError("Сервер не найден", code="not_found")
+        if not server.get("linked"):
+            raise OperationError("Сервер отвязан локально", code="unlinked")
+        if mutate and server.get("management_mode") == "readonly":
+            raise SafeGuardError(
+                f"Сервер в режиме «Только мониторинг»: {action} запрещены. "
+                "Переключите режим на «Управлять как есть»."
+            )
+        if server.get("auth_type") == "password" and not self.secrets.get("ssh_password", server_id):
+            raise OperationError(
+                "Для этого сервера не сохранён SSH-пароль. Укажите доступы заново.",
+                code="credentials_required",
+            )
+        return server
+
+    def _admin_client(self, server_id: str, *, mutate: bool, action: str) -> tuple[dict, Any]:
+        server = self._require_server_admin(server_id, action, mutate=mutate)
+        try:
+            client = self._server_command_client(server)
+        except SSHError as exc:
+            raise OperationError("Не удалось подготовить SSH-подключение: " + str(exc)[:240], code="ssh") from exc
+        return server, client
+
+    @staticmethod
+    def _admin_path(path: str) -> str:
+        try:
+            return normalize_server_path(path)
+        except AdminArgumentError as exc:
+            raise OperationError(str(exc), code="validation") from exc
+
+    def server_services(self, server_id: str) -> list[dict]:
+        _, client = self._admin_client(server_id, mutate=False, action="просмотр служб VPS")
+        try:
+            output = client.run(SERVICE_LIST_COMMAND, timeout=30, retries=1)
+        except SSHError as exc:
+            raise OperationError("Не удалось получить список служб: " + str(exc)[:240], code="ssh") from exc
+        return parse_services(output)
+
+    def server_service_action(self, server_id: str, unit: str, action: str) -> dict:
+        server, client = self._admin_client(
+            server_id, mutate=True, action="управление службами VPS",
+        )
+        try:
+            command = build_service_action_command(unit, action)
+            status_command = build_service_status_command(unit)
+        except AdminArgumentError as exc:
+            raise OperationError(str(exc), code="validation") from exc
+        try:
+            client.run(command, timeout=90, retries=1)
+        except SSHError as exc:
+            raise OperationError(
+                f"Не удалось выполнить «{action}» для службы {unit}: " + str(exc)[:240],
+                code="ssh",
+            ) from exc
+        state = ""
+        try:
+            state = client.run(status_command, timeout=15, retries=1).strip()
+        except SSHError:
+            pass
+        self.log(
+            "Служба VPS: " + action, details=f"{unit} · состояние: {state or '—'}", server=server,
+        )
+        return {"ok": True, "unit": unit, "action": action, "state": state}
+
+    def server_service_logs(self, server_id: str, unit: str = "", lines: int = 200) -> str:
+        _, client = self._admin_client(server_id, mutate=False, action="просмотр журнала VPS")
+        try:
+            command = build_logs_command(unit, lines)
+        except AdminArgumentError as exc:
+            raise OperationError(str(exc), code="validation") from exc
+        try:
+            return client.run(command, timeout=40, retries=1)
+        except SSHError as exc:
+            raise OperationError("Не удалось прочитать журнал: " + str(exc)[:240], code="ssh") from exc
+
+    def server_list_directory(self, server_id: str, path: str) -> dict:
+        server, client = self._admin_client(server_id, mutate=False, action="просмотр файлов VPS")
+        normalized = self._admin_path(path)
+        try:
+            script = build_list_dir_script(normalized)
+            output = client.run("python3 -", timeout=30, retries=1, stdin_data=script)
+            entries = parse_list_dir_output(output)
+        except AdminArgumentError as exc:
+            raise OperationError(str(exc), code="validation") from exc
+        except SSHError as exc:
+            raise OperationError("Не удалось прочитать каталог: " + str(exc)[:240], code="ssh") from exc
+        except ValueError as exc:
+            raise OperationError(str(exc), code="ssh") from exc
+        return {"path": normalized, "entries": entries, "roots": list(SERVER_FILE_ROOTS)}
+
+    def server_read_file(self, server_id: str, path: str) -> bytes:
+        _, client = self._admin_client(server_id, mutate=False, action="просмотр файлов VPS")
+        normalized = self._admin_path(path)
+        try:
+            script = build_read_file_script(normalized)
+            output = client.run(
+                "python3 -", timeout=40, retries=1, stdin_data=script, redact_output=False,
+            )
+            return parse_read_file_output(output)
+        except AdminArgumentError as exc:
+            raise OperationError(str(exc), code="validation") from exc
+        except SSHError as exc:
+            raise OperationError("Не удалось прочитать файл: " + str(exc)[:240], code="ssh") from exc
+        except ValueError as exc:
+            raise OperationError(str(exc), code="ssh") from exc
+
+    def server_write_file(self, server_id: str, path: str, content: bytes | bytearray) -> dict:
+        server, client = self._admin_client(
+            server_id, mutate=True, action="изменение файлов VPS",
+        )
+        normalized = self._admin_path(path)
+        data = bytes(content)
+        if len(data) > FILE_WRITE_LIMIT:
+            raise OperationError("Файл больше 5 МБ нельзя записать через встроенный редактор", code="validation")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+        backup = normalized + ".bak-" + stamp
+        backup_created = False
+        try:
+            output = client.run(build_backup_file_command(normalized, backup), timeout=20, retries=1)
+            backup_created = "WPP_BACKUP_OK" in output
+            client.run(
+                build_write_file_command(normalized), timeout=60, retries=1,
+                stdin_data=base64.b64encode(data).decode("ascii"),
+            )
+        except AdminArgumentError as exc:
+            raise OperationError(str(exc), code="validation") from exc
+        except SSHError as exc:
+            raise OperationError("Не удалось записать файл: " + str(exc)[:240], code="ssh") from exc
+        self.log(
+            "Файл на сервере изменён",
+            details=normalized + (f" · резервная копия: {Path(backup).name}" if backup_created else ""),
+            server=server,
+        )
+        return {"ok": True, "path": normalized, "size": len(data), "backup": backup if backup_created else ""}
+
+    def server_firewall_status(self, server_id: str) -> str:
+        _, client = self._admin_client(server_id, mutate=False, action="просмотр файрвола VPS")
+        try:
+            return client.run(firewall_status_command(), timeout=30, retries=1)
+        except SSHError as exc:
+            raise OperationError("Не удалось прочитать состояние файрвола: " + str(exc)[:240], code="ssh") from exc
+
+    def server_firewall_action(self, server_id: str, action: str, port: int, protocol: str = "tcp") -> dict:
+        server, client = self._admin_client(
+            server_id, mutate=True, action="изменение файрвола VPS",
+        )
+        try:
+            port_value = int(port)
+            command = build_firewall_action_command(action, port_value, protocol)
+        except (TypeError, ValueError) as exc:
+            raise OperationError(str(exc), code="validation") from exc
+        except AdminArgumentError as exc:
+            raise OperationError(str(exc), code="validation") from exc
+        if action == "delete" and protocol == "tcp" and port_value == int(server.get("ssh_port", 22)):
+            raise OperationError("Нельзя закрыть TCP-порт, через который приложение подключается по SSH", code="validation")
+        try:
+            output = client.run(command, timeout=45, retries=1)
+        except SSHError as exc:
+            raise OperationError("Не удалось изменить файрвол: " + str(exc)[:240], code="ssh") from exc
+        self.log(
+            "Файрвол VPS: правило " + ("открыто" if action == "allow" else "удалено"),
+            details=f"{port_value}/{protocol}", server=server,
+        )
+        return {"ok": True, "action": action, "port": port_value, "protocol": protocol, "output": output.strip()}
+
+    def ssh_console(self, server_id: str, command: str, *, progress: Progress = None,
+                    timeout: int = 120) -> dict:
+        server = self._require_server_admin(server_id, "команды в SSH-консоли", mutate=True)
+        command = str(command or "").strip()
+        if not command:
+            raise OperationError("Введите команду для SSH-консоли", code="validation")
+        if len(command) > 16000:
+            raise OperationError("Слишком длинная команда для SSH-консоли", code="validation")
+        try:
+            client = self._server_command_client(server)
+        except SSHError as exc:
+            raise OperationError("Не удалось подготовить SSH-подключение: " + str(exc)[:240], code="ssh") from exc
+        try:
+            output = client.run(
+                command, timeout=max(5, int(timeout)), retries=1,
+                on_line=(lambda line: progress(line)) if progress else None,
+            )
+            ok, code, error = True, 0, ""
+        except SSHError as exc:
+            output = str(getattr(exc, "output", "") or "")
+            ok, code, error = False, int(exc.code or 1), str(exc)
+        self.log(
+            "SSH-консоль: команда выполнена" + ("" if ok else " с ошибкой"),
+            "ok" if ok else "warn", "", server=server, level="info" if ok else "warn",
+        )
+        return {"ok": ok, "code": code, "output": output, "error": error}
 
     # ------------------------------------------------------------------
     # Резервные копии

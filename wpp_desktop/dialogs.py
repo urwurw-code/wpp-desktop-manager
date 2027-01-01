@@ -402,6 +402,9 @@ class EditServerDialog(QDialog):
         self.name_edit = QLineEdit(str(server.get("name", "")))
         self.name_edit.setPlaceholderText("Например, Франкфурт · основной")
         self.host_edit = QLineEdit(str(server.get("host", "")))
+        self.panel_url_edit = QLineEdit(str(server.get("panel_url", "") or ""))
+        self.panel_url_edit.setPlaceholderText("https://panel.example.com/panel-… (пусто — из сканирования)")
+        self.panel_url_edit.setClearButtonEnabled(True)
         self.port_spin = QSpinBox()
         self.port_spin.setRange(1, 65535)
         self.port_spin.setValue(int(server.get("ssh_port", 22) or 22))
@@ -443,6 +446,7 @@ class EditServerDialog(QDialog):
 
         self._name_label = _field_label("Название")
         self._host_label = _field_label("IP-адрес или домен")
+        self._panel_url_label = _field_label("Адрес панели")
         self._port_label = _field_label("SSH-порт")
         self._user_label = _field_label("SSH-логин")
         self._auth_label = _field_label("Способ входа")
@@ -451,6 +455,7 @@ class EditServerDialog(QDialog):
         self._passphrase_label = _field_label("Парольная фраза ключа")
         form.addRow(self._name_label, self.name_edit)
         form.addRow(self._host_label, self.host_edit)
+        form.addRow(self._panel_url_label, self.panel_url_edit)
         form.addRow(self._port_label, self.port_spin)
         form.addRow(self._user_label, self.user_edit)
         form.addRow(self._auth_label, self.auth_combo)
@@ -463,7 +468,8 @@ class EditServerDialog(QDialog):
         outer.addLayout(form)
         outer.addWidget(Banner(
             "Если изменить IP-адрес или домен VPS, локальная карта и импортированная инвентаризация будут очищены — пересканируйте сервер. "
-            "Смена имени, тегов, SSH-порта или доступов карту не сбрасывает.",
+            "Смена имени, тегов, SSH-порта или доступов карту не сбрасывает. "
+            "Адрес панели можно указать вручную; пустое поле — использовать найденный при сканировании.",
             "info", icon_name="info",
         ))
         self.auth_combo.currentIndexChanged.connect(self._auth_changed)
@@ -506,6 +512,7 @@ class EditServerDialog(QDialog):
         return {
             "name": self.name_edit.text().strip(),
             "host": self.host_edit.text().strip(),
+            "panel_url": self.panel_url_edit.text().strip(),
             "ssh_port": self.port_spin.value(),
             "ssh_user": self.user_edit.text().strip(),
             "auth_type": self.auth_combo.currentData(),

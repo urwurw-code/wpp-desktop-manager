@@ -18,6 +18,8 @@ from wpp_desktop.pages.install import InstallPage
 from wpp_desktop.panel_dialogs import (
     AccessLinkDialog, CascadeDialog, ConnectionDialog, DirectAccountDialog, NodeAddDialog, SubscriptionDialog,
 )
+from wpp_desktop.panel_extras import OpenFluxProfileDialog, PanelExtrasDialog
+from wpp_desktop.server_admin import ServerAdminDialog
 from wpp_desktop.theme import palette
 from wpp_desktop.wizard_connect import ConnectWizard
 
@@ -112,6 +114,7 @@ def test_panel_control_inventory_and_actions(window, ctx, qapp):
     for name in ("add_connection_button", "add_user_button", "add_sub_button", "add_node_button"):
         assert hasattr(page, name), name
         assert getattr(page, name).isEnabled(), name
+    assert hasattr(page, "more_button") and page.more_button.menu() is not None
     assert not hasattr(page, "fill_demo_button")
     assert page.proto_hint.text() == "Изменения применяются панелью WPP"
     assert page.proto_summary.text() == "5 включено из 9"
@@ -189,9 +192,11 @@ def test_panel_dialogs_collect_real_wpp_parameters(qapp, ctx):
     edit_server.name_edit.setText("Переименованный VPS")
     edit_server.tags_edit.setText("основной, test")
     edit_server.mode_combo.setCurrentIndex(edit_server.mode_combo.findData("readonly"))
+    edit_server.panel_url_edit.setText("https://panel.example.com/custom-panel")
     values = edit_server.values()
     assert values["name"] == "Переименованный VPS" and values["tags"] == "основной, test"
     assert values["management_mode"] == "readonly" and values["host"] == server["host"]
+    assert values["panel_url"] == "https://panel.example.com/custom-panel"
 
     node = NodeAddDialog(None)
     node.token_edit.setText("wppnode1-token")
@@ -211,6 +216,14 @@ def test_panel_dialogs_collect_real_wpp_parameters(qapp, ctx):
         None, title="Ссылка подписки WPP", name="Семья", link=short_link,
     )
     assert link_dialog.link_edit.text() == short_link
+
+    flux = OpenFluxProfileDialog(None, profile={
+        "id": "0123456789abcdef", "name": "OpenFlux", "url": "https://docs.example.com/p",
+        "platform": "ios", "transport": "telemost",
+    })
+    flux_values = flux.values()
+    assert flux_values["profile_id"] == "0123456789abcdef"
+    assert flux_values["platform"] == "ios" and flux_values["transport"] == "telemost"
 
     cascade_connections = [{
         "id": "vless-direct", "name": "VLESS", "protocol": "vless", "enabled": True,
@@ -468,6 +481,99 @@ def test_operation_success_callbacks_toast_without_error(window, ctx, qapp, monk
     updates_page._run_update(sid, "v3.0.4", backup_first=False, confirmed=True, specific_kind="update")
     assert toasts and "Версия WPP изменена: v3.0.3 → v3.0.4" in toasts[-1][0]
     assert toasts[-1][1] == "success"
+
+
+def test_server_admin_dialog_loads_tabs_and_console(qapp, ctx, monkeypatch):
+    core = ctx.core
+    sid = connect_fixture_server(core)
+    server = core.server(sid)
+    monkeypatch.setattr(core, "server_services", lambda server_id: [
+        {"unit": "caddy.service", "active": "active", "sub": "running", "description": "Caddy"},
+        {"unit": "xray.service", "active": "inactive", "sub": "dead", "description": "Xray"},
+    ])
+    monkeypatch.setattr(core, "server_service_logs", lambda *args, **kwargs: "log line")
+    monkeypatch.setattr(core, "server_list_directory", lambda server_id, path: {
+        "path": path,
+        "entries": [{"name": "connections.json", "is_dir": False, "size": 3, "mtime": 1}],
+        "roots": [],
+    })
+    monkeypatch.setattr(core, "server_firewall_status", lambda server_id: "Status: active\n")
+
+    def fake_console(server_id, command, progress=None, timeout=120):
+        if progress:
+            progress("console line")
+        return {"ok": True, "code": 0, "output": "console line\n", "error": ""}
+
+    monkeypatch.setattr(core, "ssh_console", fake_console)
+    dialog = ServerAdminDialog(None, ctx, server)
+    assert dialog.tabs.count() == 5
+    assert dialog.services_table.rowCount() == 2
+    dialog.tabs.setCurrentIndex(1)
+    settle(qapp, rounds=1)
+    assert "log line" in dialog.logs_view.toPlainText()
+    dialog.tabs.setCurrentIndex(2)
+    settle(qapp, rounds=1)
+    assert dialog.file_list.count() == 1
+    dialog.tabs.setCurrentIndex(3)
+    settle(qapp, rounds=1)
+    assert "Status: active" in dialog.firewall_view.toPlainText()
+    dialog.tabs.setCurrentIndex(4)
+    settle(qapp, rounds=1)
+    dialog.console_input.setText("echo test")
+    dialog._run_console()
+    assert wait_until(qapp, lambda: dialog._console_worker is None, timeout=5.0)
+    console_text = dialog.console_view.toPlainText()
+    assert "$ echo test" in console_text and "console line" in console_text
+    dialog.close()
+
+
+def test_panel_extras_dialog_state_and_routing_mode(qapp, ctx):
+    sid = connect_fixture_server(ctx.core)
+    server = ctx.core.server(sid)
+    state = {
+        "version": "v3.0.3", "domain": "203.0.113.9", "panel_path": "/panel-ip",
+        "connections": [
+            {"id": "vless-direct", "name": "VLESS", "protocol": "vless", "enabled": True},
+            {"id": "awg31-primary", "name": "AWG", "protocol": "awg31", "enabled": True},
+        ],
+        "users": [{"id": "u-cdn", "name": "CDN user", "protocol": "vless", "cdn": {"enabled": True}}],
+        "openflux": {"url": "https://docs.example.com/doc", "enabled": True, "ios_compatible": False},
+        "openflux_profiles": [{
+            "id": "0123456789abcdef", "name": "Профиль", "platform": "android",
+            "enabled": True, "transport": "yandex",
+        }],
+        "routing": {
+            "profiles": {"vless-direct": {
+                "enabled": True, "ru_direct": True, "direct_domains": ["example.ru"],
+            }},
+            "awg_profiles": {"awg31-primary": {
+                "mode": "custom", "allowed_ips": ["203.0.113.0/24"],
+            }},
+        },
+    }
+    dialog = PanelExtrasDialog(None, ctx, server, state)
+    assert dialog.tabs.count() == 6
+    assert not dialog.domain_attach_box.isHidden()
+    assert dialog.domain_url.text() == "https://203.0.113.9/panel-ip"
+    assert dialog.openflux_table.rowCount() == 1
+    assert dialog.routing_combo.count() == 2
+    assert "Российские сайты напрямую" in dialog.routing_current.text()
+    assert "example.ru" in dialog.routing_current.text()
+    assert dialog.cdn_combo.count() == 1
+    awg_index = dialog.routing_combo.findData("awg31-primary")
+    dialog.routing_combo.setCurrentIndex(awg_index)
+    settle(qapp, rounds=1)
+    assert not dialog.routing_awg_box.isHidden()
+    assert dialog.routing_rules_box.isHidden()
+    assert "203.0.113.0/24" in dialog.routing_current.text()
+    dialog.close()
+
+    readonly_server = dict(server, management_mode="readonly")
+    readonly = PanelExtrasDialog(None, ctx, readonly_server, state)
+    assert not readonly.domain_attach_button.isEnabled()
+    assert not readonly.openflux_save.isEnabled()
+    assert not readonly.routing_add.isEnabled()
+    readonly.close()
 
 
 def test_connect_existing_wizard_auto_flow(ctx, qapp, monkeypatch):

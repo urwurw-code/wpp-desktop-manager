@@ -2,8 +2,9 @@
 
 Страница показывает последний снимок, полученный по SSH, и позволяет
 создавать, изменять и удалять подключения, пользователей, подписки, ноды и
-мост через внутренний HTTP API самой панели WPP (по SSH). Сложные настройки
-вроде CDN-маршрутизации, сайта и OpenFlux открываются в веб-панели.
+мост через внутренний HTTP API самой панели WPP (по SSH). Дополнительные
+функции (домен, пароль, резервная копия, OpenFlux, CDN Doctor, маршрутизация)
+вынесены в окно «Ещё»; часть функций остаётся в веб-панели.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import json
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QScrollArea, QTableWidget,
+    QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QScrollArea, QTableWidget,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -22,7 +23,9 @@ from ..panel_dialogs import (
     AccessLinkDialog, CascadeDialog, ConnectionDialog, DirectAccountDialog, NodeAddDialog,
     SubscriptionDialog,
 )
+from ..panel_extras import PanelExtrasDialog
 from ..servermap import _open_panel
+from ..server_admin import ServerAdminDialog
 from ..theme import palette
 from ..widgets import (
     Badge, Banner, Card, EmptyState, IconTile, PageHeader, button, clear_layout,
@@ -90,6 +93,15 @@ class PanelPage(BasePage):
         self.open_button.setObjectName("openPanelButton")
         self.open_button.clicked.connect(self._open_current_panel)
         header.actions.addWidget(self.open_button)
+        self.more_button = button("Ещё", icon_name="more", variant="secondary")
+        self.more_button.setToolTip("Дополнительные функции WPP и управление сервером по SSH")
+        more_menu = QMenu(self)
+        more_menu.addAction("Дополнительные функции WPP…", self._open_panel_extras)
+        more_menu.addSeparator()
+        more_menu.addAction("Управление сервером (SSH)…", lambda: self._open_server_admin(0))
+        more_menu.addAction("Встроенная SSH-консоль…", lambda: self._open_server_admin(4))
+        self.more_button.setMenu(more_menu)
+        header.actions.addWidget(self.more_button)
         root.addWidget(header)
         self.banner_holder = QVBoxLayout()
         self.banner_holder.setSpacing(8)
@@ -460,6 +472,47 @@ class PanelPage(BasePage):
         server = self.current_server()
         if server:
             _open_panel(self, self.ctx, server)
+
+    def _open_panel_extras(self) -> None:
+        server = self.current_server()
+        if not server:
+            return
+        if not server.get("linked"):
+            self.message("Сервер отвязан", "Сначала восстановите привязку на экране «Серверы».", tone="warn", icon_name="unlink")
+            return
+        if not server.get("wpp_installed"):
+            self.message("На VPS не установлена WPP", "Дополнительные функции доступны после установки панели.", tone="warn", icon_name="alert")
+            return
+        if not self.ensure_ssh_credentials(server["id"]):
+            return
+        state = self._load_panel_state(server["id"])
+        if state is None:
+            return
+        dialog = PanelExtrasDialog(self, self.ctx, server, state)
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        self._refresh_all()
+
+    def _open_server_admin(self, tab: int = 0) -> None:
+        server = self.current_server()
+        if not server:
+            return
+        if not server.get("linked"):
+            self.message("Сервер отвязан", "Сначала восстановите привязку на экране «Серверы».", tone="warn", icon_name="unlink")
+            return
+        if not self.ensure_ssh_credentials(server["id"]):
+            return
+        dialog = ServerAdminDialog(self, self.ctx, server, initial_tab=tab)
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
 
     # ------------------------------------------------------------------
     # Изменяющие операции панели WPP
@@ -1178,11 +1231,41 @@ class PanelPage(BasePage):
             col.addWidget(label(f"{node.get('domain') or 'домен не указан'} · роль: {node.get('role', 'output')}", "muted"))
             cl.addLayout(col, 1)
             if editable:
+                restore_btn = icon_button("refresh", "Восстановить Node API token")
+                restore_btn.clicked.connect(lambda checked=False, n=node: self._restore_node_token(n))
+                cl.addWidget(restore_btn, 0, Qt.AlignmentFlag.AlignTop)
                 del_btn = icon_button("trash", "Удалить ноду")
                 del_btn.clicked.connect(lambda checked=False, n=node: self._delete_node(n))
                 cl.addWidget(del_btn, 0, Qt.AlignmentFlag.AlignTop)
             self.nodes_layout.addWidget(card)
         self.nodes_layout.addStretch(1)
+
+    def _restore_node_token(self, node: dict) -> None:
+        server = self._require_panel_editable()
+        if not server:
+            return
+        remote_id = self._remote_row_id(node)
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("Восстановить Node API token")
+        dialog.setLabelText(
+            f"Новый Node API token для ноды «{node.get('name', '')}». "
+            "Он заменит сохранённый токен и восстановит управление нодой."
+        )
+        dialog.setTextEchoMode(QLineEdit.EchoMode.Password)
+        dialog.setOkButtonText("Проверить и заменить")
+        dialog.setCancelButtonText("Отмена")
+        if dialog.exec() != QInputDialog.DialogCode.Accepted:
+            return
+        token = dialog.textValue().strip()
+        if not token:
+            self.error("Не указан токен", "Вставьте новый Node API token.")
+            return
+        self._run_panel_operation(
+            title="Восстановление токена ноды",
+            description=f"Новый Node API token для ноды «{node.get('name', '')}». Панель проверит его и восстановит доступ.",
+            fn=lambda progress: self.core.restore_node_token(server["id"], remote_id, token, progress=progress),
+            success_text="Токен ноды восстановлен",
+        )
 
     # ------------------------------------------------------------------
     # Каскады

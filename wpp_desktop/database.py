@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS servers(
     latest_version TEXT NOT NULL DEFAULT '',
     domain TEXT NOT NULL DEFAULT '',
     panel_url TEXT NOT NULL DEFAULT '',
+    panel_url_manual TEXT NOT NULL DEFAULT '',
     panel_login TEXT NOT NULL DEFAULT '',
     management_mode TEXT NOT NULL DEFAULT 'manage',
     os_name TEXT NOT NULL DEFAULT '',
@@ -199,6 +200,11 @@ class Database:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
+        columns = {str(row[1]) for row in self.conn.execute("PRAGMA table_info(servers)")}
+        if "panel_url_manual" not in columns:
+            self.conn.execute(
+                "ALTER TABLE servers ADD COLUMN panel_url_manual TEXT NOT NULL DEFAULT ''"
+            )
         self.conn.commit()
         self._tx_depth = 0
 
@@ -288,7 +294,7 @@ class Database:
         columns = [
             "id", "name", "host", "ssh_port", "ssh_user", "auth_type", "key_path",
             "environment", "kind", "linked", "status", "demo", "wpp_installed",
-            "wpp_version", "latest_version", "domain", "panel_url", "panel_login",
+            "wpp_version", "latest_version", "domain", "panel_url", "panel_url_manual", "panel_login",
             "management_mode", "os_name", "arch", "tmp_free_mb", "vartmp_free_mb",
             "users_count", "traffic_today", "ports_json", "firewall_json", "cert_json",
             "snapshot_json", "drift_json", "tags", "notes", "last_seen", "created_at", "updated_at",
@@ -298,7 +304,7 @@ class Database:
             "ssh_port": 22, "ssh_user": "root", "auth_type": "password", "key_path": "",
             "environment": "production", "kind": "new", "linked": 1, "status": "unknown",
             "demo": 0, "wpp_installed": 0, "wpp_version": "", "latest_version": "",
-            "domain": "", "panel_url": "", "panel_login": "", "management_mode": "manage",
+            "domain": "", "panel_url": "", "panel_url_manual": "", "panel_login": "", "management_mode": "manage",
             "os_name": "", "arch": "", "users_count": 0, "traffic_today": 0.0,
             "ports_json": "[]", "firewall_json": "{}", "cert_json": "{}", "snapshot_json": "{}",
             "drift_json": "[]", "tags": "", "notes": "", "last_seen": "", "created_at": now, "updated_at": now,
@@ -323,7 +329,7 @@ class Database:
         allowed = {
             "name", "host", "ssh_port", "ssh_user", "auth_type", "key_path", "environment",
             "kind", "linked", "status", "demo", "wpp_installed", "wpp_version",
-            "latest_version", "domain", "panel_url", "panel_login", "management_mode",
+            "latest_version", "domain", "panel_url", "panel_url_manual", "panel_login", "management_mode",
             "os_name", "arch", "tmp_free_mb", "vartmp_free_mb", "users_count",
             "traffic_today", "ports_json", "firewall_json", "cert_json", "snapshot_json",
             "drift_json", "tags", "notes", "last_seen",

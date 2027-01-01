@@ -26,13 +26,13 @@ SERVICE_FILE = REQUEST.get("service_file") or "/etc/systemd/system/tproxy-panel.
 KEY_FILE = REQUEST.get("key_file") or "/var/lib/tproxy-panel/session.key"
 BASE_URL = REQUEST.get("base_url") or "http://127.0.0.1:8090"
 SENSITIVE = {
-    "secret", "secrets", "token", "tokens", "password", "passwords", "passphrase",
+    "secret", "secrets", "token", "tokens", "password", "passwords", "passphrase", "key",
     "hwid_hash", "device_secrets", "private_key", "privatekey", "api_key", "hash",
     "session", "session_key", "credential", "credentials",
 }
 SENSITIVE_FRAGMENTS = (
     "secret", "token", "password", "passwd", "passphrase", "private", "preshared",
-    "hwid", "api_key", "session", "credential",
+    "hwid", "api_key", "session", "credential", "import_uri",
 )
 
 
@@ -79,6 +79,10 @@ def panel_domain():
     return domain
 
 
+def panel_config():
+    return service_env("WEBPROXY_DOMAIN").strip(), panel_path()
+
+
 def is_sensitive_key(key):
     name = str(key).lower()
     return name in SENSITIVE or any(fragment in name for fragment in SENSITIVE_FRAGMENTS)
@@ -94,6 +98,35 @@ def scrub(value, key=""):
     return value
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def session_values():
+    key = open(KEY_FILE, "rb").read()
+    token = str(int(time.time())) + "-" + secrets.token_hex(16)
+    sid = token + "." + hmac.new(key, token.encode(), hashlib.sha256).hexdigest()
+    csrf = hmac.new(key, b"csrf:" + sid.encode(), hashlib.sha256).hexdigest()
+    return "sid=" + sid, csrf
+
+
+def collect_openflux():
+    base = REQUEST.get("openflux_dir") or "/etc/web-proxy-panel/openflux"
+    main = read_json(base + "/config.json", {})
+    profiles = []
+    try:
+        for entry in os.listdir(base + "/profiles"):
+            if not re.fullmatch(r"[a-f0-9]{16}", entry):
+                continue
+            profile = read_json(base + "/profiles/" + entry + "/config.json", None)
+            if isinstance(profile, dict):
+                profiles.append(profile)
+    except OSError:
+        pass
+    return scrub(main if isinstance(main, dict) else {}), scrub(profiles)
+
+
 def collect_state():
     users_path = REQUEST.get("users_file") or "/etc/web-proxy-panel/users.json"
     connections_path = REQUEST.get("connections_file") or "/etc/web-proxy-panel/connections.json"
@@ -103,6 +136,8 @@ def collect_state():
     connections_doc = read_json(connections_path, {"connections": []})
     nodes_doc = read_json(nodes_path, [])
     cascades_doc = read_json(cascades_path, {})
+    routing_doc = read_json(REQUEST.get("routing_file") or "/var/lib/tproxy-panel/routing.json", {})
+    openflux_main, openflux_profiles = collect_openflux()
     if not isinstance(users_doc, dict):
         users_doc = {}
     if not isinstance(connections_doc, dict):
@@ -129,6 +164,9 @@ def collect_state():
         "subscriptions": scrub(users_doc.get("subscriptions", []) if isinstance(users_doc.get("subscriptions"), list) else []),
         "nodes": scrub(nodes_doc),
         "cascades": scrub(cascades_doc),
+        "routing": scrub(routing_doc),
+        "openflux": openflux_main,
+        "openflux_profiles": openflux_profiles,
     })
 
 
@@ -176,19 +214,16 @@ def post():
         emit({"ok": False, "message": "Недопустимый адрес операции панели."})
         return
     try:
-        key = open(KEY_FILE, "rb").read()
+        cookie, csrf = session_values()
     except OSError:
         emit({"ok": False, "message": "Не удалось прочитать ключ сессии панели WPP. Проверьте, что панель установлена и служба tproxy-panel запущена."})
         return
-    token = str(int(time.time())) + "-" + secrets.token_hex(16)
-    sid = token + "." + hmac.new(key, token.encode(), hashlib.sha256).hexdigest()
-    csrf = hmac.new(key, b"csrf:" + sid.encode(), hashlib.sha256).hexdigest()
     payload = {str(k): str(v) for k, v in form.items() if v is not None}
     payload["csrf"] = csrf
     data = urllib.parse.urlencode(payload).encode("utf-8")
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
-        "Cookie": "sid=" + sid,
+        "Cookie": cookie,
         "X-WPP-Async": "1",
         "Accept": "application/json",
         "User-Agent": "WPP-Desktop-Manager",
@@ -196,30 +231,35 @@ def post():
     url = BASE_URL + panel_path() + endpoint
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
 
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
-
     opener = urllib.request.build_opener(NoRedirect)
     status = 0
     body = b""
     location = ""
+    set_cookie = ""
     try:
         with opener.open(request, timeout=int(REQUEST.get("timeout", 180))) as response:
             status = response.status
             body = response.read()
             location = response.headers.get("Location", "")
+            set_cookie = response.headers.get("Set-Cookie", "")
     except urllib.error.HTTPError as exc:
         status = exc.code
         body = exc.read()
         location = exc.headers.get("Location", "") if exc.headers else ""
+        set_cookie = exc.headers.get("Set-Cookie", "") if exc.headers else ""
     except Exception as exc:
         emit({"ok": False, "message": "Не удалось обратиться к панели WPP: " + str(exc)})
         return
     text = body.decode("utf-8", "replace")
     if 300 <= status < 400:
         if "/login" in location:
-            emit({"ok": False, "message": "Не удалось авторизоваться в панели WPP. Проверьте службу tproxy-panel и файл ключа сессии."})
+            if endpoint == "/password" and status == 303 and "max-age=0" in set_cookie.lower():
+                # Успешная смена пароля: панель ротирует ключ сессии и
+                # принудительно завершает вход, поэтому редирект на /login
+                # здесь является признаком успеха.
+                emit({"ok": True, "status": status, "location": location})
+            else:
+                emit({"ok": False, "message": "Не удалось авторизоваться в панели WPP. Проверьте службу tproxy-panel и файл ключа сессии."})
         else:
             emit({"ok": True, "status": status, "location": location})
         return
@@ -241,6 +281,114 @@ def post():
     emit({"ok": True, "status": status, "location": location, "body": text[:300]})
 
 
+def download_backup():
+    try:
+        cookie, _ = session_values()
+    except OSError:
+        emit({"ok": False, "message": "Не удалось прочитать ключ сессии панели WPP."})
+        return
+    url = BASE_URL + panel_path() + "/backup-download"
+    request = urllib.request.Request(
+        url, headers={"Cookie": cookie, "Accept": "application/zip,*/*", "User-Agent": "WPP-Desktop-Manager"},
+    )
+    opener = urllib.request.build_opener(NoRedirect)
+    status = 0
+    body = b""
+    location = ""
+    disposition = ""
+    content_type = ""
+    try:
+        with opener.open(request, timeout=120) as response:
+            status = response.status
+            body = response.read()
+            location = response.headers.get("Location", "")
+            disposition = response.headers.get("Content-Disposition", "")
+            content_type = response.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        body = exc.read()
+        location = exc.headers.get("Location", "") if exc.headers else ""
+    except Exception as exc:
+        emit({"ok": False, "message": "Не удалось скачать резервную копию WPP: " + str(exc)})
+        return
+    if 300 <= status < 400 and "/login" in location:
+        emit({"ok": False, "message": "Не удалось авторизоваться в панели WPP."})
+        return
+    if status != 200:
+        emit({"ok": False, "status": status, "message": "Панель WPP не отдала резервную копию (HTTP %d)." % status})
+        return
+    if "text/html" in content_type.lower():
+        emit({"ok": False, "message": "Панель WPP вернула страницу вместо архива. Проверьте службу tproxy-panel."})
+        return
+    match = re.search(r'filename="?([^";]+)"?', disposition)
+    filename = match.group(1) if match else "wpp-settings-backup.zip"
+    emit({"ok": True, "filename": filename, "size": len(body),
+          "content_b64": base64.b64encode(body).decode("ascii")})
+
+
+def restore_backup():
+    try:
+        raw = base64.b64decode(REQUEST.get("content_b64", "") or "")
+    except Exception:
+        emit({"ok": False, "message": "Некорректные данные резервной копии."})
+        return
+    if not raw or len(raw) > 16 * 1024 * 1024:
+        emit({"ok": False, "message": "Архив пуст или превышает лимит 16 МБ."})
+        return
+    try:
+        cookie, csrf = session_values()
+    except OSError:
+        emit({"ok": False, "message": "Не удалось прочитать ключ сессии панели WPP."})
+        return
+    url = BASE_URL + panel_path() + "/backup-restore"
+    request = urllib.request.Request(
+        url, data=raw, method="POST",
+        headers={
+            "Cookie": cookie, "X-WPP-CSRF": csrf, "Content-Type": "application/zip",
+            "Accept": "application/json", "User-Agent": "WPP-Desktop-Manager",
+        },
+    )
+    opener = urllib.request.build_opener(NoRedirect)
+    status = 0
+    body = b""
+    location = ""
+    try:
+        with opener.open(request, timeout=240) as response:
+            status = response.status
+            body = response.read()
+            location = response.headers.get("Location", "")
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        body = exc.read()
+        location = exc.headers.get("Location", "") if exc.headers else ""
+    except Exception as exc:
+        emit({"ok": False, "message": "Не удалось восстановить резервную копию WPP: " + str(exc)})
+        return
+    if 300 <= status < 400:
+        emit({"ok": False, "message": "Не удалось авторизоваться в панели WPP для восстановления."})
+        return
+    try:
+        parsed = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("ok") is True and status < 400:
+        emit({"ok": True, "status": status, "data": parsed})
+        return
+    if isinstance(parsed, dict) and parsed.get("message"):
+        emit({"ok": False, "status": status, "message": str(parsed["message"])})
+        return
+    emit({"ok": False, "status": status, "message": "Панель WPP отклонила восстановление (HTTP %d)." % status})
+
+
+def domain_status():
+    job = read_json(REQUEST.get("domain_state_file") or "/run/web-panel-proxy-domain.json", {})
+    if not isinstance(job, dict):
+        job = {}
+    emit({"ok": True, "job": {key: job.get(key) for key in (
+        "id", "domain", "previous", "state", "message", "started",
+    ) if key in job}})
+
+
 try:
     action = REQUEST.get("action")
     if action == "state":
@@ -249,6 +397,12 @@ try:
         collect_links()
     elif action == "post":
         post()
+    elif action == "domain_status":
+        domain_status()
+    elif action == "download_backup":
+        download_backup()
+    elif action == "restore_backup":
+        restore_backup()
     else:
         emit({"ok": False, "message": "Неизвестная операция панели."})
 except Exception as exc:
@@ -274,8 +428,7 @@ def parse_remote_output(output: str) -> dict:
     raise ValueError("Панель WPP не вернула результат операции")
 
 
-# Разрешённые изменяющие endpoints панели WPP. Пароль и восстановление бэкапа
-# сюда не входят: для них нужны отдельные сценарии с дополнительным подтверждением.
+# Разрешённые изменяющие endpoints панели WPP.
 PANEL_WRITE_ENDPOINTS = {
     "/connection-action",
     "/create-account",
@@ -286,6 +439,14 @@ PANEL_WRITE_ENDPOINTS = {
     "/cascade-action",
     "/ssh-cascade-action",
     "/cascade-ops",
+    "/password",
+    "/domain-action",
+    "/backup-restore",
+    "/openflux",
+    "/openflux-profile",
+    "/cdn-doctor-run",
+    "/cdn-doctor-repair",
+    "/routing-action",
 }
 
 CONNECTION_PROTOCOLS = ("vless", "hysteria", "awg20", "awg31", "mtproto", "web", "naive", "mieru")

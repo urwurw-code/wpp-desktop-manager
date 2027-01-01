@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import base64
 import gzip
 import hashlib
 import hmac
@@ -876,6 +877,45 @@ def test_update_server_record_edits_vps_and_invalidates_on_host_change(ctx, tmp_
     assert core.db.users(sid) == [] and core.db.protocols(sid) == []
 
 
+def test_update_server_record_manual_panel_url_survives_scan(ctx, monkeypatch):
+    core = ctx.core
+    sid = connect_fixture_server(core)
+    server = core.server(sid)
+    result = core.update_server_record(
+        sid, name=server["name"], host=server["host"], ssh_port=22, ssh_user="root",
+        auth_type="password", panel_url="https://panel.example.com/my-panel",
+    )
+    assert result["panel_url"] == "https://panel.example.com/my-panel"
+    assert result["panel_url_manual"] == "https://panel.example.com/my-panel"
+
+    scan = sample_scan(server["host"], domain="auto.example.com")
+    scan["panel_url"] = "https://auto.example.com/auto-path"
+    core.apply_scan(sid, scan, import_data=True)
+    current = core.server(sid)
+    assert current["panel_url"] == "https://panel.example.com/my-panel"
+    assert current["panel_url_auto"] == "https://auto.example.com/auto-path"
+
+    core.update_server_record(
+        sid, name=server["name"], host=server["host"], ssh_port=22, ssh_user="root",
+        auth_type="password", panel_url="",
+    )
+    assert core.server(sid)["panel_url"] == "https://auto.example.com/auto-path"
+
+    with pytest.raises(OperationError) as info:
+        core.update_server_record(
+            sid, name=server["name"], host=server["host"], ssh_port=22, ssh_user="root",
+            auth_type="password", panel_url="javascript:alert(1)",
+        )
+    assert info.value.code == "validation"
+
+    changed = core.update_server_record(
+        sid, name=server["name"], host="203.0.113.99", ssh_port=22, ssh_user="root",
+        auth_type="password", panel_url="https://auto.example.com/auto-path",
+    )
+    assert changed["domain"] == "" and changed["panel_url"] == ""
+    assert changed["panel_url_manual"] == "" and changed["wpp_installed"] == 0
+
+
 def test_panel_crud_sends_real_wpp_forms_and_resyncs(ctx, monkeypatch):
     core = ctx.core
     sid = connect_fixture_server(core)
@@ -983,6 +1023,105 @@ def test_panel_crud_sends_real_wpp_forms_and_resyncs(ctx, monkeypatch):
     assert calls[-1][1]["form"]["operation"] == "location" and calls[-1][1]["form"]["country_code"] == "de"
 
 
+def test_panel_extra_methods_use_real_endpoints(ctx, monkeypatch, tmp_path):
+    core = ctx.core
+    sid = connect_fixture_server(core, domain="")
+    calls: list[dict] = []
+    attached = {"done": False}
+
+    def fake_scan(server_id, progress=None):
+        return sample_scan(domain="panel.example.com" if attached["done"] else "")
+
+    def fake_remote(server_id, request, progress=None, timeout=240):
+        calls.append(copy.deepcopy(request))
+        action = request.get("action")
+        if action == "domain_status":
+            attached["done"] = True
+            return {"ok": True, "job": {
+                "state": "done", "message": "Домен подключён", "id": "job1",
+                "domain": "panel.example.com",
+            }}
+        if action == "download_backup":
+            return {
+                "ok": True, "filename": "wpp-settings-test.zip", "size": 4,
+                "content_b64": base64.b64encode(b"PK\x03\x04").decode("ascii"),
+            }
+        if action == "restore_backup":
+            return {"ok": True, "data": {"ok": True, "files": 3}}
+        return {"ok": True}
+
+    monkeypatch.setattr(core, "_panel_remote", fake_remote)
+    monkeypatch.setattr(core, "scan_server", fake_scan)
+
+    domain_result = core.attach_panel_domain(sid, "panel.example.com")
+    assert domain_result["domain"] == "panel.example.com" and domain_result["resynced"] is True
+    assert any(
+        call.get("endpoint") == "/domain-action" and call.get("form") == {"domain": "panel.example.com"}
+        for call in calls
+    )
+    assert core.server(sid)["domain"] == "panel.example.com"
+
+    core.change_panel_password(sid, "NewPass123")
+    assert calls[-1]["endpoint"] == "/password" and calls[-1]["form"] == {"a": "NewPass123"}
+    assert core.secrets.get("panel_password", sid) == "NewPass123"
+
+    core.save_openflux(sid, url="https://docs.example.com/d", ios_compatible=True)
+    assert calls[-1]["endpoint"] == "/openflux"
+    assert calls[-1]["form"] == {
+        "operation": "save", "url": "https://docs.example.com/d", "ios_compatible": "1",
+    }
+    core.openflux_action(sid, "rotate")
+    assert calls[-1]["form"] == {"operation": "rotate"}
+    core.save_openflux_profile(
+        sid, name="Профиль", url="https://docs.example.com/p", platform="ios", transport="telemost",
+    )
+    assert calls[-1]["endpoint"] == "/openflux-profile"
+    assert calls[-1]["form"]["operation"] == "create" and calls[-1]["form"]["name"] == "Профиль"
+    core.openflux_profile_action(sid, "0123456789abcdef", "delete")
+    assert calls[-1]["form"] == {"operation": "delete", "id": "0123456789abcdef"}
+
+    core.run_cdn_doctor(sid, "u-1", repair=True)
+    assert calls[-1]["endpoint"] == "/cdn-doctor-repair" and calls[-1]["form"] == {"id": "u-1"}
+
+    core.save_routing(
+        sid, "vless-direct", "add-selected", protocol="vless", flags=["ru_direct"],
+        direct_domains="example.ru",
+    )
+    assert calls[-1]["endpoint"] == "/routing-action"
+    assert calls[-1]["form"]["operation"] == "add-selected"
+    assert calls[-1]["form"]["select_ru_direct"] == "1"
+    assert calls[-1]["form"]["direct_domains_delta"] == "example.ru"
+    core.save_routing(
+        sid, "awg31-primary", "remove-selected", protocol="awg31", allowed_ips="203.0.113.0/24",
+    )
+    assert calls[-1]["form"]["allowed_ips_delta"] == "203.0.113.0/24"
+    with pytest.raises(OperationError):
+        core.save_routing(sid, "vless-direct", "add-selected", protocol="vless")
+
+    node_token = "wppnode1_NEW_NODE_SECRET"
+    core.restore_node_token(sid, "0123456789abcdef", node_token)
+    assert calls[-1]["endpoint"] == "/node-action"
+    assert calls[-1]["form"] == {
+        "operation": "replace-token", "id": "0123456789abcdef", "connection_token": node_token,
+    }
+
+    destination = tmp_path / "wpp-backup.zip"
+    downloaded = core.download_panel_backup(sid, destination)
+    assert destination.read_bytes() == b"PK\x03\x04" and downloaded["size"] == 4
+    assert calls[-1]["action"] == "download_backup"
+
+    source = tmp_path / "restore.zip"
+    source.write_bytes(b"PK\x03\x04restore")
+    restored = core.restore_panel_backup(sid, source)
+    assert restored["files"] == 3 and restored["resynced"] is True
+    assert calls[-1]["action"] == "restore_backup"
+    assert base64.b64decode(calls[-1]["content_b64"]) == b"PK\x03\x04restore"
+
+    logs_text = json.dumps(core.db.logs(500), ensure_ascii=False)
+    assert "NewPass123" not in logs_text
+    assert node_token not in logs_text
+
+
 def test_panel_mutations_are_blocked_in_readonly_mode(ctx, monkeypatch):
     core = ctx.core
     sid = connect_fixture_server(core, management_mode="monitor")
@@ -993,6 +1132,117 @@ def test_panel_mutations_are_blocked_in_readonly_mode(ctx, monkeypatch):
     with pytest.raises(SafeGuardError):
         core.create_subscription(sid, name="Нельзя", connection_ids=["vless-direct"])
     assert calls == []
+
+
+def test_server_admin_methods_run_over_ssh_and_keep_secrets_out(ctx):
+    core = ctx.core
+    sid = connect_fixture_server(core)
+
+    class AdminSSH:
+        def __init__(self):
+            self.calls: list[dict] = []
+
+        def run(self, command, timeout=15, retries=1, on_line=None, stdin_data=None,
+                pty=False, redact_output=True):
+            self.calls.append({
+                "command": command, "stdin": stdin_data, "on_line": bool(on_line),
+                "redact_output": redact_output,
+            })
+            if "systemctl list-units" in command:
+                return "caddy.service loaded active running Caddy\n● broken.service loaded failed failed Broken\n"
+            if "systemctl is-active" in command:
+                return "active\n"
+            if "systemctl --no-ask-password" in command:
+                return ""
+            if "journalctl" in command:
+                return "2027-01-01T00:00:00+0000 host caddy[1]: log line\n"
+            if "python3 -" in command:
+                script = stdin_data or ""
+                if "os.scandir" in script:
+                    return "WPP_FS_LIST:" + json.dumps([
+                        {"name": "file.txt", "is_dir": False, "size": 4, "mtime": 1},
+                        {"name": "sub", "is_dir": True, "size": 0, "mtime": 1},
+                    ])
+                if "WPP_FS_FILE" in script:
+                    return "WPP_FS_FILE:" + base64.b64encode(b"hello").decode("ascii")
+            if "cp -p" in command:
+                return "WPP_BACKUP_OK\n"
+            if "base64 -d >" in command:
+                return ""
+            if "ufw status verbose" in command:
+                return "Status: active\n"
+            if "ufw --force allow" in command:
+                return "Rule added\n"
+            if "ufw --force delete" in command:
+                return "Rule deleted\n"
+            if on_line and "echo" in command:
+                on_line("stream line")
+                return "stream line\n"
+            return ""
+
+    fake = AdminSSH()
+    core.ssh_client_factory = lambda cfg: fake
+
+    services = core.server_services(sid)
+    assert [item["unit"] for item in services] == ["caddy.service", "broken.service"]
+    assert services[1]["active"] == "failed"
+
+    action = core.server_service_action(sid, "caddy.service", "restart")
+    assert action["state"] == "active"
+    assert "systemctl --no-ask-password restart" in fake.calls[-2]["command"]
+    with pytest.raises(OperationError):
+        core.server_service_action(sid, "caddy.service; rm -rf /", "restart")
+
+    logs = core.server_service_logs(sid, "caddy.service", 50)
+    assert "log line" in logs
+    directory = core.server_list_directory(sid, "/etc/web-proxy-panel")
+    assert [item["name"] for item in directory["entries"]] == ["file.txt", "sub"]
+    file_bytes = core.server_read_file(sid, "/etc/web-proxy-panel/connections.json")
+    assert file_bytes == b"hello"
+    assert fake.calls[-1]["redact_output"] is False
+
+    written = core.server_write_file(
+        sid, "/etc/web-proxy-panel/connections.json", b"new configuration content",
+    )
+    assert Path(written["backup"]).name.startswith("connections.json.bak-")
+    write_call = next(call for call in fake.calls if "base64 -d >" in call["command"])
+    assert base64.b64decode(write_call["stdin"]) == b"new configuration content"
+
+    firewall = core.server_firewall_status(sid)
+    assert "Status: active" in firewall
+    allow = core.server_firewall_action(sid, "allow", 8443, "tcp")
+    assert allow["port"] == 8443 and "Rule added" in allow["output"]
+    with pytest.raises(OperationError):
+        core.server_firewall_action(sid, "delete", 22, "tcp")
+
+    streamed: list[str] = []
+    console = core.ssh_console(sid, "echo hello", progress=streamed.append)
+    assert console["ok"] is True and console["output"] == "stream line\n"
+    assert streamed == ["stream line"]
+    logs_text = json.dumps(core.db.logs(500), ensure_ascii=False)
+    assert "new configuration content" not in logs_text
+    assert "echo hello" not in logs_text
+
+
+def test_server_admin_mutations_are_blocked_in_readonly(ctx):
+    core = ctx.core
+    sid = connect_fixture_server(core, management_mode="monitor")
+
+    class NoopSSH:
+        def run(self, *args, **kwargs):
+            return ""
+
+    core.ssh_client_factory = lambda cfg: NoopSSH()
+    with pytest.raises(SafeGuardError):
+        core.ssh_console(sid, "echo hello")
+    with pytest.raises(SafeGuardError):
+        core.server_service_action(sid, "caddy.service", "restart")
+    with pytest.raises(SafeGuardError):
+        core.server_write_file(sid, "/etc/web-proxy-panel/connections.json", b"x")
+    with pytest.raises(SafeGuardError):
+        core.server_firewall_action(sid, "allow", 8443, "tcp")
+    with pytest.raises(SafeGuardError):
+        core.save_openflux(sid, url="https://docs.example.com/d")
 
 
 def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
@@ -1020,7 +1270,18 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8")
+            raw_bytes = self.rfile.read(length)
+            if self.path.endswith("/backup-restore"):
+                captured.append({
+                    "path": self.path, "cookie": self.headers.get("Cookie", ""),
+                    "csrf": self.headers.get("X-WPP-CSRF", ""), "raw": raw_bytes,
+                })
+                if raw_bytes[:2] == b"PK":
+                    self._json(200, {"ok": True, "files": 2})
+                else:
+                    self._json(400, {"ok": False, "message": "bad archive"})
+                return
+            raw = raw_bytes.decode("utf-8")
             form = {k: v[-1] for k, v in urllib.parse.parse_qs(raw).items()}
             captured.append({
                 "path": self.path, "cookie": self.headers.get("Cookie", ""),
@@ -1033,6 +1294,12 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
             if operation == "login":
                 self.send_response(303)
                 self.send_header("Location", "/panel-test/login")
+                self.end_headers()
+                return
+            if self.path.endswith("/password"):
+                self.send_response(303)
+                self.send_header("Location", "/panel-test/login")
+                self.send_header("Set-Cookie", "sid=; Path=/panel-test; Max-Age=0; HttpOnly")
                 self.end_headers()
                 return
             if self.path.endswith("/node-action"):
@@ -1048,6 +1315,20 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
                     "id": "u-1", "name": "Александр", "protocol": "vless",
                     "enabled": True, "link": "vless://secret-profile-link",
                 }]})
+                return
+            if self.path == "/panel-test/backup-download":
+                if not self.headers.get("Cookie", "").startswith("sid="):
+                    self.send_response(302)
+                    self.send_header("Location", "/panel-test/login")
+                    self.end_headers()
+                    return
+                payload = b"PK\x03\x04backup"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", 'attachment; filename="wpp-settings-test.zip"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
                 return
             self._json(404, {"ok": False})
 
@@ -1129,6 +1410,55 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
         links = run({"action": "links", "users_file": str(users), "api_key_file": str(api_key)})
         assert links["subscriptions"][0]["url"] == "https://panel.example.com/wpp-sub/team/SUB-TOKEN-SECRET"
         assert links["profiles"]["u-1"]["link"] == "vless://secret-profile-link"
+
+        job_file = tmp_path / "domain-job.json"
+        job_file.write_text(json.dumps({
+            "id": "job1", "domain": "panel.example.com", "previous": "203.0.113.1",
+            "state": "running", "message": "Проверяем DNS", "started": 123,
+        }), encoding="utf-8")
+        status = run({"action": "domain_status", "domain_state_file": str(job_file)})
+        assert status["job"]["state"] == "running" and status["job"]["message"] == "Проверяем DNS"
+
+        password = run({"action": "post", "endpoint": "/password", "form": {"a": "test-password"}})
+        assert password["ok"] is True and password["status"] == 303
+        assert captured[-1]["path"].endswith("/password")
+
+        backup = run({"action": "download_backup"})
+        assert backup["ok"] is True and backup["filename"] == "wpp-settings-test.zip"
+        assert base64.b64decode(backup["content_b64"]) == b"PK\x03\x04backup"
+
+        restore = run({
+            "action": "restore_backup",
+            "content_b64": base64.b64encode(b"PK\x03\x04data").decode("ascii"),
+        })
+        assert restore["ok"] is True and restore["data"]["files"] == 2
+        assert captured[-1]["raw"] == b"PK\x03\x04data" and captured[-1]["csrf"]
+
+        routing = tmp_path / "routing.json"
+        routing.write_text(json.dumps({
+            "profiles": {"vless-direct": {"ru_direct": True, "direct_domains": ["example.ru"]}},
+            "awg_profiles": {"awg31-primary": {"mode": "custom", "allowed_ips": ["203.0.113.0/24"]}},
+        }), encoding="utf-8")
+        openflux = tmp_path / "openflux"
+        (openflux / "profiles" / "0123456789abcdef").mkdir(parents=True)
+        (openflux / "config.json").write_text(json.dumps({
+            "url": "https://docs.example.com/doc", "key": "OPENFLUX-KEY-SECRET",
+            "enabled": True, "ios_compatible": False,
+        }), encoding="utf-8")
+        (openflux / "profiles" / "0123456789abcdef" / "config.json").write_text(json.dumps({
+            "id": "0123456789abcdef", "name": "Профиль", "url": "https://docs.example.com/p",
+            "key": "OPENFLUX-PROFILE-KEY", "enabled": True,
+        }), encoding="utf-8")
+        extra = run({
+            "action": "state", "users_file": str(users), "connections_file": str(connections),
+            "routing_file": str(routing), "openflux_dir": str(openflux),
+        })
+        extra_blob = json.dumps(extra, ensure_ascii=False)
+        assert "OPENFLUX-KEY-SECRET" not in extra_blob and "OPENFLUX-PROFILE-KEY" not in extra_blob
+        assert extra["routing"]["profiles"]["vless-direct"]["ru_direct"] is True
+        assert extra["routing"]["awg_profiles"]["awg31-primary"]["mode"] == "custom"
+        assert extra["openflux"]["url"] == "https://docs.example.com/doc"
+        assert extra["openflux_profiles"][0]["name"] == "Профиль"
     finally:
         server.shutdown()
         server.server_close()
