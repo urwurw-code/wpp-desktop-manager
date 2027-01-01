@@ -618,6 +618,10 @@ class Core:
                     traffic_today=round(sum(float(u.get("traffic_used_gb", 0) or 0) for u in scan.get("users", [])), 2),
                 )
                 drift = []
+            else:
+                # Трафик меняется постоянно и не является дрейфом конфигурации:
+                # обновляем счётчики сразу, не подменяя остальную инвентаризацию.
+                self.db.update_traffic(server_id, scan)
         self.log(
             "Сканирование сервера" + (" (первое подключение)" if first else " (пересканирование)"),
             "ok",

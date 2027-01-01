@@ -137,11 +137,54 @@ def collect_state():
     nodes_doc = read_json(nodes_path, [])
     cascades_doc = read_json(cascades_path, {})
     routing_doc = read_json(REQUEST.get("routing_file") or "/var/lib/tproxy-panel/routing.json", {})
+    traffic_doc = read_json(
+        REQUEST.get("traffic_file") or "/var/lib/tproxy-panel/traffic.json", {}
+    )
+    if not isinstance(traffic_doc, dict) or not traffic_doc:
+        fallback_traffic = users_doc.get("traffic") if isinstance(users_doc, dict) else None
+        traffic_doc = fallback_traffic if isinstance(fallback_traffic, dict) else {}
     openflux_main, openflux_profiles = collect_openflux()
     if not isinstance(users_doc, dict):
         users_doc = {}
     if not isinstance(connections_doc, dict):
         connections_doc = {}
+
+    def traffic_gb(profile_id):
+        entry = traffic_doc.get(str(profile_id))
+        if not isinstance(entry, dict):
+            return None
+        total = 0.0
+        for key in ("up", "down"):
+            try:
+                total += max(0.0, float(entry.get(key, 0) or 0))
+            except (TypeError, ValueError):
+                return None
+        return round(total / (1024 ** 3), 2)
+
+    raw_users = users_doc.get("users", []) if isinstance(users_doc.get("users"), list) else []
+    users_with_traffic = []
+    for item in raw_users:
+        if not isinstance(item, dict):
+            continue
+        prepared = dict(item)
+        used = traffic_gb(prepared.get("id", ""))
+        if used is not None:
+            prepared["traffic_used_gb"] = used
+        users_with_traffic.append(prepared)
+    raw_subscriptions = (
+        users_doc.get("subscriptions", []) if isinstance(users_doc.get("subscriptions"), list) else []
+    )
+    subscriptions_with_traffic = []
+    for item in raw_subscriptions:
+        if not isinstance(item, dict):
+            continue
+        prepared = dict(item)
+        profile_ids = prepared.get("profile_ids") if isinstance(prepared.get("profile_ids"), list) else []
+        observed = [traffic_gb(str(pid)) for pid in profile_ids]
+        observed = [value for value in observed if value is not None]
+        if observed:
+            prepared["traffic_used_gb"] = round(sum(observed), 2)
+        subscriptions_with_traffic.append(prepared)
     if isinstance(nodes_doc, dict):
         nodes_doc = nodes_doc.get("nodes", [])
     if not isinstance(nodes_doc, list):
@@ -160,8 +203,9 @@ def collect_state():
         "panel_path": panel_path(),
         "version": read_text("/etc/web-proxy-panel/version").strip(),
         "connections": connections,
-        "users": scrub(users_doc.get("users", []) if isinstance(users_doc.get("users"), list) else []),
-        "subscriptions": scrub(users_doc.get("subscriptions", []) if isinstance(users_doc.get("subscriptions"), list) else []),
+        "users": scrub(users_with_traffic),
+        "subscriptions": scrub(subscriptions_with_traffic),
+        "traffic": scrub(traffic_doc),
         "nodes": scrub(nodes_doc),
         "cascades": scrub(cascades_doc),
         "routing": scrub(routing_doc),

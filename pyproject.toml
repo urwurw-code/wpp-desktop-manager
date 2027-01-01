@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wpp-desktop-manager"
-version = "0.5.2"
+version = "0.5.3"
 description = "Локальный GUI-центр управления WEB PANEL PROXY на VPS"
 readme = "README.md"
 requires-python = ">=3.10"

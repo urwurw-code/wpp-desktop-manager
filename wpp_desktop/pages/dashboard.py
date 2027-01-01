@@ -403,7 +403,7 @@ class DashboardPage(BasePage):
                      hint=(f"{updates} доступно обновление" if updates else "все панели актуальны")),
             StatCard(self.ctx.tr("Пользователи", "Users"), str(users_total), icon_name="users", tone="blue",
                      hint=f"{active_total} активных · {max(0, users_total - active_total)} отключено"),
-            StatCard(self.ctx.tr("Трафик за сутки", "Traffic today"), format_traffic(traffic), icon_name="activity", tone="warn",
+            StatCard(self.ctx.tr("Трафик пользователей", "User traffic"), format_traffic(traffic), icon_name="activity", tone="warn",
                      hint=f"по данным {panels} панелей"),
         ]
         for card in kpis:

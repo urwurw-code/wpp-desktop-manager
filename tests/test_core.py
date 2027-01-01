@@ -312,6 +312,50 @@ def test_parse_inventory_keeps_secrets_out():
     assert inv["nodes"][0]["domain"] == "node.example.com"
 
 
+def test_parse_inventory_maps_wpp_traffic_counters():
+    gib = 1024 ** 3
+    files = {
+        "/etc/web-proxy-panel/users.json": json.dumps({
+            "users": [
+                {"id": "u-direct", "name": "direct", "protocol": "vless", "enabled": True,
+                 "traffic_limit_bytes": 50 * gib, "secret": "UUID-SECRET"},
+                {"id": "u-sub-a", "name": "sub-a", "protocol": "vless", "enabled": True,
+                 "subscription_id": "sub-team", "traffic_limit_bytes": 10 * gib},
+                {"id": "u-sub-b", "name": "sub-b", "protocol": "hysteria", "enabled": True,
+                 "subscription_id": "sub-team"},
+                {"id": "u-off", "name": "disabled", "protocol": "awg20", "disabled": True},
+            ],
+            "subscriptions": [
+                {"id": "sub-team", "name": "Team", "enabled": True, "max_devices": 3,
+                 "profile_ids": ["u-sub-a", "u-sub-b"], "traffic_limit_bytes": 20 * gib,
+                 "devices": [{"revoked": False}, {"revoked": True}]},
+                {"id": "sub-guest", "name": "Guest", "enabled": True, "profile_ids": ["u-missing"],
+                 "traffic_used_gb": 7.5, "devices": []},
+            ],
+        }),
+        "/var/lib/tproxy-panel/traffic.json": json.dumps({
+            "u-direct": {"up": 2 * gib, "down": int(3.5 * gib), "protocol": "vless"},
+            "u-sub-a": {"up": 1 * gib, "down": 2 * gib, "protocol": "vless"},
+            "u-sub-b": {"up": 0, "down": 512 * 1024 ** 2, "protocol": "hysteria"},
+            "stale-profile": {"up": 100 * gib, "down": 0, "protocol": "vless"},
+        }),
+    }
+    inv = parse_inventory(files)
+    assert "UUID-SECRET" not in json.dumps(inv, ensure_ascii=False)
+    users = {user["name"]: user for user in inv["users"]}
+    assert users["direct"]["traffic_used_gb"] == 5.5
+    assert users["direct"]["traffic_limit_gb"] == 50.0
+    assert users["sub-a"]["traffic_used_gb"] == 3.0
+    assert users["sub-a"]["traffic_limit_gb"] == 10.0
+    assert users["sub-b"]["traffic_used_gb"] == 0.5
+    assert users["disabled"]["traffic_used_gb"] == 0.0
+    subscriptions = {sub["name"]: sub for sub in inv["subscriptions"]}
+    assert subscriptions["Team"]["traffic_used_gb"] == 3.5
+    assert subscriptions["Team"]["traffic_limit_gb"] == 20.0
+    assert subscriptions["Team"]["device_count"] == 1
+    assert subscriptions["Guest"]["traffic_used_gb"] == 7.5
+
+
 def test_scan_uses_panel_domain_and_path_from_systemd_env():
     files = {
         "/etc/systemd/system/tproxy-panel.service": (
@@ -452,6 +496,29 @@ def test_scan_server_tracks_drift_and_keeps_inventory_until_sync(ctx, monkeypatc
     assert same == []
     changed = core.apply_scan(sid, copy.deepcopy(old), import_data=True, first=True)
     assert changed == [] and len(core.db.users(sid)) == before_users
+
+
+def test_rescan_refreshes_traffic_without_reimporting_inventory(ctx):
+    core = ctx.core
+    sid = connect_fixture_server(core)
+    scan = sample_scan()
+    traffic = {"alex": 100.25, "maria": 50.5, "dev-team": 0.0, "test": 7.75}
+    for user in scan["users"]:
+        user["traffic_used_gb"] = traffic[user["name"]]
+    scan["subscriptions"][0]["traffic_used_gb"] = 321.5
+    users_before = len(core.db.users(sid))
+    protocols_before = [(row["id"], row["enabled"]) for row in core.db.protocols(sid)]
+
+    core.apply_scan(sid, scan, import_data=False)
+
+    assert len(core.db.users(sid)) == users_before
+    assert [(row["id"], row["enabled"]) for row in core.db.protocols(sid)] == protocols_before
+    users = {row["name"]: row for row in core.db.users(sid)}
+    for name, expected in traffic.items():
+        assert users[name]["traffic_used_gb"] == expected
+    subscriptions = {row["name"]: row for row in core.db.subscriptions(sid)}
+    assert subscriptions["Команда"]["traffic_used_gb"] == 321.5
+    assert core.server(sid)["traffic_today"] == round(sum(traffic.values()), 2)
 
 
 def test_test_connection_and_scan_with_fields_use_injected_client(ctx):
@@ -1718,10 +1785,15 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
                 "id": "u-direct", "name": "Александр", "protocol": "vless", "enabled": True,
                 "secret": "TOP-SECRET", "connection_id": "vless-direct", "device_secrets": ["x"],
                 "server_private_key": "AWG-PRIVATE-SECRET", "preshared_key": "PSK-SECRET",
+            }, {
+                "id": "u-sub", "name": "Профиль подписки", "protocol": "vless", "enabled": True,
+                "secret": "SUB-PROFILE-SECRET", "subscription_id": "sub-1",
+                "connection_id": "vless-direct",
             }],
             "subscriptions": [{
                 "id": "sub-1", "name": "Семья", "enabled": True, "token": "SUB-TOKEN-SECRET",
                 "max_devices": 2, "custom_id": "team",
+                "profile_ids": ["u-sub"],
                 "connections": [{"id": "vless-direct", "name": "VLESS", "protocol": "vless"}],
                 "devices": [{"id": "d1", "name": "iPhone", "revoked": False, "hwid_hash": "HWID-SECRET"}],
             }],
@@ -1738,17 +1810,28 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
         }]), encoding="utf-8")
         cascades = tmp_path / "cascades.json"
         cascades.write_text(json.dumps({"entries": {"c1": {"name": "Cascade", "password": "CASCADE-SECRET"}}}), encoding="utf-8")
+        traffic = tmp_path / "traffic.json"
+        traffic.write_text(json.dumps({
+            "u-direct": {"up": 2 * 1024 ** 3, "down": 3 * 1024 ** 3, "protocol": "vless"},
+            "u-sub": {"up": 512 * 1024 ** 2, "down": 1536 * 1024 ** 2, "protocol": "vless"},
+        }), encoding="utf-8")
         state = run({
             "action": "state", "users_file": str(users), "connections_file": str(connections),
             "nodes_file": str(nodes), "cascades_file": str(cascades),
+            "traffic_file": str(traffic),
         })
         blob = json.dumps(state, ensure_ascii=False)
         for secret in ("TOP-SECRET", "SUB-TOKEN-SECRET", "HWID-SECRET", "ADV-SECRET", "NODE-TOKEN",
-                       "CASCADE-SECRET", "AWG-PRIVATE-SECRET", "PSK-SECRET"):
+                       "CASCADE-SECRET", "AWG-PRIVATE-SECRET", "PSK-SECRET", "SUB-PROFILE-SECRET"):
             assert secret not in blob
         assert state["domain"] == "panel.example.com"
         assert state["connections"][0]["name"] == "VLESS" and "advanced" not in state["connections"][0]
         assert state["subscriptions"][0]["devices"][0]["name"] == "iPhone"
+        assert state["subscriptions"][0]["traffic_used_gb"] == 2.0
+        state_users = {item["id"]: item for item in state["users"]}
+        assert state_users["u-direct"]["traffic_used_gb"] == 5.0
+        assert state_users["u-sub"]["traffic_used_gb"] == 2.0
+        assert state["traffic"]["u-direct"]["up"] == 2 * 1024 ** 3
         assert state["nodes"][0]["name"] == "Нода"
 
         api_key = tmp_path / "api.key"
@@ -1798,6 +1881,7 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
         extra = run({
             "action": "state", "users_file": str(users), "connections_file": str(connections),
             "routing_file": str(routing), "openflux_dir": str(openflux),
+            "traffic_file": str(traffic),
         })
         extra_blob = json.dumps(extra, ensure_ascii=False)
         assert "OPENFLUX-KEY-SECRET" not in extra_blob and "OPENFLUX-PROFILE-KEY" not in extra_blob

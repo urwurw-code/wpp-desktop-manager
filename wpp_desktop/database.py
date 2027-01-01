@@ -455,6 +455,37 @@ class Database:
     def delete_subscription(self, sub_id: str) -> None:
         self.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
 
+    def update_traffic(self, server_id: str, scan: dict) -> None:
+        """Обновляет только счётчики трафика, не меняя остальную инвентаризацию."""
+        now = utc_now()
+        users = [row for row in (scan.get("users") or []) if isinstance(row, dict)]
+        subscriptions = [row for row in (scan.get("subscriptions") or []) if isinstance(row, dict)]
+        with self.transaction():
+            for row in users:
+                remote_id = row.get("id") or row.get("name") or "user"
+                self.execute(
+                    "UPDATE users SET traffic_used_gb=?, updated_at=? "
+                    "WHERE server_id=? AND (id=? OR id=?)",
+                    (
+                        float(row.get("traffic_used_gb", 0) or 0), now, server_id,
+                        f"{server_id}:imported:{remote_id}", str(remote_id),
+                    ),
+                )
+            for row in subscriptions:
+                remote_id = row.get("id") or row.get("name") or "sub"
+                self.execute(
+                    "UPDATE subscriptions SET traffic_used_gb=?, updated_at=? "
+                    "WHERE server_id=? AND (id=? OR id=?)",
+                    (
+                        float(row.get("traffic_used_gb", 0) or 0), now, server_id,
+                        f"{server_id}:imported:{remote_id}", str(remote_id),
+                    ),
+                )
+            self.update_server(
+                server_id,
+                traffic_today=round(sum(float(row.get("traffic_used_gb", 0) or 0) for row in users), 2),
+            )
+
     def nodes(self, server_id: str) -> list[dict]:
         return self.query("SELECT * FROM nodes WHERE server_id=? ORDER BY rowid", (server_id,))
 

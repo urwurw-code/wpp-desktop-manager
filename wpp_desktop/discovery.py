@@ -192,6 +192,7 @@ paths = [
     '/etc/web-proxy-panel/ssh-cascades.json',
     '/var/lib/tproxy-panel/data.json',
     '/var/lib/tproxy-panel/nodes.json',
+    '/var/lib/tproxy-panel/traffic.json',
     '/etc/systemd/system/tproxy-panel.service',
     '/etc/systemd/system/caddy.service.d/tproxy.conf',
 ]
@@ -343,6 +344,10 @@ def parse_inventory(files: dict[str, str]) -> dict:
     }
     connections_doc = _json_or_none(files.get("/etc/web-proxy-panel/connections.json"))
     users_doc = _json_or_none(files.get("/etc/web-proxy-panel/users.json"))
+    traffic_doc = _json_or_none(files.get("/var/lib/tproxy-panel/traffic.json"))
+    if not isinstance(traffic_doc, dict) or not traffic_doc:
+        fallback_traffic = users_doc.get("traffic") if isinstance(users_doc, dict) else None
+        traffic_doc = fallback_traffic if isinstance(fallback_traffic, dict) else {}
     nodes_doc = _json_or_none(files.get("/etc/web-proxy-panel/nodes.json")) or _json_or_none(files.get("/var/lib/tproxy-panel/nodes.json"))
     cascades_doc = _json_or_none(files.get("/etc/web-proxy-panel/cascades.json"))
     data_doc = _json_or_none(files.get("/var/lib/tproxy-panel/data.json"))
@@ -355,6 +360,19 @@ def parse_inventory(files: dict[str, str]) -> dict:
     inventory["panel_host"] = panel_host
     inventory["panel_path"] = panel_path
     seen_protocols: set[str] = set()
+
+    def traffic_gb(profile_id: str) -> float | None:
+        entry = traffic_doc.get(str(profile_id))
+        if not isinstance(entry, dict):
+            return None
+        total = 0.0
+        for key in ("up", "down"):
+            try:
+                total += max(0.0, float(entry.get(key, 0) or 0))
+            except (TypeError, ValueError):
+                return None
+        return round(total / (1024 ** 3), 2)
+
     for row in _rows(connections_doc, "connections"):
         code = _map_remote_protocol(str(row.get("protocol", "")), row.get("config") if isinstance(row.get("config"), dict) else {})
         if code not in PROTOCOLS_BY_CODE:
@@ -377,6 +395,24 @@ def parse_inventory(files: dict[str, str]) -> dict:
     for raw in _rows(users_doc, "subscriptions"):
         if not isinstance(raw.get("id"), str):
             continue
+        limit = raw.get("traffic_limit_gb")
+        if limit is None and raw.get("traffic_limit_bytes") is not None:
+            try:
+                limit = round(float(raw["traffic_limit_bytes"]) / (1024 ** 3), 2)
+            except (TypeError, ValueError):
+                limit = 0
+        profile_ids = raw.get("profile_ids") if isinstance(raw.get("profile_ids"), list) else []
+        profile_traffic = [traffic_gb(str(item)) for item in profile_ids]
+        observed = [value for value in profile_traffic if value is not None]
+        if observed:
+            used = round(sum(observed), 2)
+        else:
+            used = raw.get("traffic_used_gb")
+            if used is None and raw.get("traffic_used_bytes") is not None:
+                try:
+                    used = round(float(raw["traffic_used_bytes"]) / (1024 ** 3), 2)
+                except (TypeError, ValueError):
+                    used = 0
         protocols = []
         for item in raw.get("connections", []) if isinstance(raw.get("connections"), list) else []:
             if isinstance(item, dict):
@@ -395,7 +431,8 @@ def parse_inventory(files: dict[str, str]) -> dict:
             "token": "", "enabled": raw.get("enabled", True) is not False,
             "max_devices": int(raw.get("max_devices", 0) or 0),
             "device_count": sum(1 for d in raw.get("devices", []) if isinstance(d, dict) and not d.get("revoked")) if isinstance(raw.get("devices"), list) else 0,
-            "traffic_used_gb": 0, "traffic_limit_gb": 0, "protocols": protocols,
+            "traffic_used_gb": float(used or 0), "traffic_limit_gb": float(limit or 0),
+            "protocols": protocols,
         })
     inventory["subscriptions"] = subscriptions
     for raw in _rows(users_doc, "users"):
@@ -408,7 +445,9 @@ def parse_inventory(files: dict[str, str]) -> dict:
                 limit = round(float(raw["traffic_limit_bytes"]) / (1024 ** 3), 2)
             except Exception:
                 limit = 0
-        used = raw.get("traffic_used_gb")
+        used = traffic_gb(raw["id"])
+        if used is None:
+            used = raw.get("traffic_used_gb")
         if used is None and raw.get("traffic_used_bytes") is not None:
             try:
                 used = round(float(raw["traffic_used_bytes"]) / (1024 ** 3), 2)

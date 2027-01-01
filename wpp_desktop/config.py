@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "WPP Desktop Manager"
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.5.3"
 APP_ORG = "WPP Desktop"
 
 REPO_OWNER = "POLESNIESOVETI12"
