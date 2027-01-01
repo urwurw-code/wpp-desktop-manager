@@ -1196,7 +1196,7 @@ def _apply_profile(
                 if int(core.db.scalar("SELECT COUNT(*) FROM servers", default=0) or 0):
                     raise ProfileBackupError(
                         "Восстановление возможно только в профиль без серверов. "
-                        "Удалите или отвяжите серверы в текущем профиле и повторите.",
+                        "Отвязка серверов не подходит — удалите записи из списка и повторите.",
                         code="not_empty",
                     )
                 if core.secrets.has_master_password:
@@ -1329,7 +1329,8 @@ def restore_profile_backup(
         raise ProfileBackupError(
             "Восстановление возможно только в профиль без серверов. "
             f"В текущем профиле сохранено серверов: {target_servers}. "
-            "Для переноса используйте чистый профиль на другом ПК.",
+            "Отвязка серверов не подходит — удалите записи из списка "
+            "или используйте чистый профиль на другом ПК.",
             code="not_empty",
         )
     if core.secrets.has_master_password:

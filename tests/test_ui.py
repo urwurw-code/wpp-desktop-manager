@@ -1079,6 +1079,7 @@ def test_settings_full_backup_restore_wiring(window, ctx, qapp, monkeypatch, tmp
         page._restore_full_backup()
         assert errors and errors[-1][0] == "Восстановление недоступно"
         assert "серверов" in errors[-1][1]
+        assert "удалите серверы" in errors[-1][1] and "отвяжите" not in errors[-1][1]
     finally:
         page.close()
         target_ctx.close()
