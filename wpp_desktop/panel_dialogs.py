@@ -9,7 +9,7 @@ from __future__ import annotations
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QHBoxLayout,
-    QLabel, QLineEdit, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QPlainTextEdit, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .dialogs import _field_label, _form
@@ -214,7 +214,7 @@ class SubscriptionDialog(QDialog):
         col.setSpacing(2)
         col.addWidget(label("Подписка WPP", "h2"))
         col.addWidget(label(
-            "Одна ссылка для выбранных включённых подключений VLESS/Hysteria2. Изменение пересоздаёт ключи устройств в WPP.",
+            "Одна ссылка для выбранных включённых подключений. Изменение лимита или набора подключений пересоздаёт ключи устройств в WPP.",
             "muted", wrap=True,
         ))
         head.addLayout(col, 1)
@@ -245,17 +245,17 @@ class SubscriptionDialog(QDialog):
         for item in self.connections:
             cid = str(item.get("id", ""))
             protocol = str(item.get("protocol", ""))
-            if not cid or protocol not in ("vless", "hysteria"):
+            if not cid or protocol not in CONNECTION_LABELS:
                 continue
             if not item.get("enabled", True):
                 continue
             check = QCheckBox(f"{item.get('name') or cid} · {CONNECTION_LABELS.get(protocol, protocol)}")
-            check.setChecked(cid in selected if editing else True)
+            check.setChecked(cid in selected if editing else protocol in ("vless", "hysteria"))
             self._checks[cid] = check
             self._connections_layout.addWidget(check)
         self._connections_layout.addStretch(1)
         if not self._checks:
-            self._connections_layout.addWidget(label("Нет включённых подключений VLESS или Hysteria2. Создайте и включите подключение на вкладке «Протоколы».", "muted", wrap=True))
+            self._connections_layout.addWidget(label("Нет включённых подключений. Создайте и включите подключение на вкладке «Протоколы».", "muted", wrap=True))
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -283,7 +283,7 @@ class SubscriptionDialog(QDialog):
             self.error.setVisible(True)
             return
         if not any(check.isChecked() for check in self._checks.values()):
-            self.error.set_text("Выберите хотя бы одно включённое подключение VLESS или Hysteria2")
+            self.error.set_text("Выберите хотя бы одно включённое подключение")
             self.error.setVisible(True)
             return
         self.error.setVisible(False)
@@ -507,9 +507,17 @@ class AccessLinkDialog(QDialog):
         outer.addLayout(head)
         if note:
             outer.addWidget(label(note, "small", wrap=True))
-        self.link_edit = QLineEdit(link)
-        self.link_edit.setReadOnly(True)
-        self.link_edit.setObjectName("code")
+        self._multiline = "\n" in link or len(link) > 300
+        if self._multiline:
+            self.link_edit = QPlainTextEdit(link)
+            self.link_edit.setReadOnly(True)
+            self.link_edit.setObjectName("code")
+            self.link_edit.setMinimumHeight(180)
+            self.link_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        else:
+            self.link_edit = QLineEdit(link)
+            self.link_edit.setReadOnly(True)
+            self.link_edit.setObjectName("code")
         outer.addWidget(label("Ссылка / ключ доступа", "small"))
         outer.addWidget(self.link_edit)
         outer.addWidget(Banner(
@@ -527,7 +535,8 @@ class AccessLinkDialog(QDialog):
         outer.addLayout(row)
 
     def _copy(self) -> None:
-        QGuiApplication.clipboard().setText(self.link_edit.text())
+        text = self.link_edit.toPlainText() if self._multiline else self.link_edit.text()
+        QGuiApplication.clipboard().setText(text)
 
 
 class CascadeDialog(QDialog):

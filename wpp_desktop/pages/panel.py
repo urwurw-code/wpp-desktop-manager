@@ -642,6 +642,7 @@ class PanelPage(BasePage):
         server = self._require_panel_editable()
         if not server:
             return
+        remote_id = self._remote_row_id(user)
         name, ok = QInputDialog.getText(self, "Переименовать пользователя", "Новое имя:", text=str(user.get("name", "")))
         if not ok:
             return
@@ -652,7 +653,7 @@ class PanelPage(BasePage):
         self._run_panel_operation(
             title="Переименование пользователя WPP",
             description=f"Новое имя: «{name}». Ключи и ссылки пользователя не изменятся.",
-            fn=lambda progress: self.core.rename_direct_account(server["id"], str(user.get("id", "")), name, progress=progress),
+            fn=lambda progress: self.core.rename_direct_account(server["id"], remote_id, name, progress=progress),
             success_text="Пользователь переименован",
         )
 
@@ -660,11 +661,12 @@ class PanelPage(BasePage):
         server = self._require_panel_editable()
         if not server:
             return
+        remote_id = self._remote_row_id(user)
         enable = user.get("status") != "active"
         self._run_panel_operation(
             title="Включить пользователя" if enable else "Отключить пользователя",
             description=f"Доступ «{user.get('name')}» будет {'включён' if enable else 'отключён'} в панели WPP.",
-            fn=lambda progress: self.core.set_direct_account_enabled(server["id"], str(user.get("id", "")), enable, progress=progress),
+            fn=lambda progress: self.core.set_direct_account_enabled(server["id"], remote_id, enable, progress=progress),
             success_text="Доступ пользователя изменён",
         )
 
@@ -672,6 +674,7 @@ class PanelPage(BasePage):
         server = self._require_panel_editable()
         if not server:
             return
+        remote_id = self._remote_row_id(user)
         if user.get("subscription_id"):
             self.message("Профиль подписки", "Этот профиль создан подпиской. Управляйте им на вкладке «Подписки».", tone="info", icon_name="link")
             return
@@ -685,7 +688,7 @@ class PanelPage(BasePage):
         self._run_panel_operation(
             title="Удаление пользователя WPP",
             description=f"Удаление «{user.get('name')}» и отзыв его ключей панелью WPP.",
-            fn=lambda progress: self.core.delete_direct_account(server["id"], str(user.get("id", "")), progress=progress),
+            fn=lambda progress: self.core.delete_direct_account(server["id"], remote_id, progress=progress),
             success_text="Пользователь удалён",
         )
 
@@ -721,7 +724,7 @@ class PanelPage(BasePage):
         state = self._load_panel_state(server["id"])
         if state is None:
             return
-        remote_id = str(sub.get("id", ""))
+        remote_id = self._remote_row_id(sub)
         payload = next((item for item in state.get("subscriptions", []) or [] if isinstance(item, dict) and str(item.get("id")) == remote_id), None)
         if payload is None:
             self.error("Подписка не найдена", "Возможно, она уже удалена в WPP. Пересканируйте сервер.")
@@ -747,10 +750,11 @@ class PanelPage(BasePage):
         server = self._require_panel_editable()
         if not server:
             return
+        remote_id = self._remote_row_id(sub)
         self._run_panel_operation(
             title="Доступ подписки",
             description=f"Доступ подписки «{sub.get('name')}» будет {'включён' if not sub.get('enabled') else 'отключён'} в панели WPP.",
-            fn=lambda progress: self.core.subscription_action(server["id"], str(sub.get("id", "")), "toggle", progress=progress),
+            fn=lambda progress: self.core.subscription_action(server["id"], remote_id, "toggle", progress=progress),
             success_text="Состояние подписки изменено",
         )
 
@@ -758,6 +762,7 @@ class PanelPage(BasePage):
         server = self._require_panel_editable()
         if not server:
             return
+        remote_id = self._remote_row_id(sub)
         if not self.confirm(
             "Сменить ссылку подписки?",
             f"Ссылка подписки «{sub.get('name')}» будет заменена, а ключи всех её устройств — отозваны. Клиентам придётся заново импортировать новую ссылку.",
@@ -768,7 +773,7 @@ class PanelPage(BasePage):
         self._run_panel_operation(
             title="Ротация ссылки подписки",
             description=f"Панель WPP заменит ссылку «{sub.get('name')}» и отзовёт ключи всех устройств.",
-            fn=lambda progress: self.core.subscription_action(server["id"], str(sub.get("id", "")), "rotate", progress=progress),
+            fn=lambda progress: self.core.subscription_action(server["id"], remote_id, "rotate", progress=progress),
             success_text="Ссылка подписки заменена",
         )
 
@@ -776,6 +781,7 @@ class PanelPage(BasePage):
         server = self._require_panel_editable()
         if not server:
             return
+        remote_id = self._remote_row_id(sub)
         if not self.confirm(
             "Удалить подписку?",
             f"Подписка «{sub.get('name')}» будет удалена из панели WPP, её ссылка и ключи устройств перестанут работать.",
@@ -786,7 +792,7 @@ class PanelPage(BasePage):
         self._run_panel_operation(
             title="Удаление подписки WPP",
             description=f"Удаление подписки «{sub.get('name')}» и её профилей панелью WPP.",
-            fn=lambda progress: self.core.subscription_action(server["id"], str(sub.get("id", "")), "delete", progress=progress),
+            fn=lambda progress: self.core.subscription_action(server["id"], remote_id, "delete", progress=progress),
             success_text="Подписка удалена",
         )
 
@@ -872,7 +878,8 @@ class PanelPage(BasePage):
         links = self._load_panel_links(server["id"])
         if links is None:
             return
-        item = next((x for x in links.get("subscriptions", []) if str(x.get("id")) == str(sub.get("id"))), None)
+        remote_id = self._remote_row_id(sub)
+        item = next((x for x in links.get("subscriptions", []) if str(x.get("id")) == remote_id), None)
         if not item:
             self.error("Ссылка подписки недоступна", "Панель WPP не вернула ссылку. Возможно, подписка удалена; пересканируйте сервер.")
             return
@@ -894,7 +901,7 @@ class PanelPage(BasePage):
         links = self._load_panel_links(server["id"])
         if links is None:
             return
-        item = (links.get("profiles") or {}).get(str(user.get("id", "")))
+        item = (links.get("profiles") or {}).get(self._remote_row_id(user))
         if not item:
             self.error("Ключ недоступен", "Панель WPP не вернула ссылку для этого пользователя. Возможно, он отключён или удалён; пересканируйте сервер.")
             return

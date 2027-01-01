@@ -30,7 +30,7 @@ from wpp_desktop.config import (
     update_workaround_command,
 )
 from wpp_desktop.core import Core, OperationError, SafeGuardError, TmpSpaceError
-from wpp_desktop.discovery import diff_snapshots, os_supported, parse_inventory
+from wpp_desktop.discovery import diff_snapshots, os_supported, parse_inventory, parse_remote_scan
 from wpp_desktop.panel_api import build_remote_script, parse_remote_output
 from wpp_desktop.security import (
     SecretStore,
@@ -40,6 +40,7 @@ from wpp_desktop.security import (
     validate_host,
     validate_tag,
 )
+from wpp_desktop.ssh import SSHClient, SSHConfig
 
 ALL_ITEMS = ("protocols", "users", "subscriptions", "nodes", "cascades")
 
@@ -282,6 +283,44 @@ def test_parse_inventory_keeps_secrets_out():
     assert inv["subscriptions"][0]["max_devices"] == 3 and inv["subscriptions"][0]["device_count"] == 1
     assert inv["subscriptions"][0]["token"] == ""
     assert inv["nodes"][0]["domain"] == "node.example.com"
+
+
+def test_scan_uses_panel_domain_and_path_from_systemd_env():
+    files = {
+        "/etc/systemd/system/tproxy-panel.service": (
+            "Environment=WEBPROXY_DOMAIN=panel.example.com\n"
+            "Environment=WEBPROXY_PANEL_PATH=/panel-test\n"
+        ),
+        "/etc/systemd/system/caddy.service.d/tproxy.conf": "Environment=TPROXY_HOSTNAME=panel.example.com\n",
+        "/etc/web-proxy-panel/connections.json": json.dumps({"connections": []}),
+        "/etc/web-proxy-panel/users.json": json.dumps({"users": [], "subscriptions": []}),
+    }
+    inv = parse_inventory(files)
+    assert inv["domain"] == "panel.example.com"
+    assert inv["panel_host"] == "panel.example.com"
+    assert inv["panel_path"] == "/panel-test"
+
+    outputs = {
+        "ssh": "hostname=panel01\nuser=root\nuid=0\narch=x86_64\nkernel=Linux 6.8\n",
+        "os": "os_id=ubuntu\nos_name=Ubuntu 24.04 LTS\nos_version_id=24.04\ntools=curl git python3\n",
+        "wpp": "installed=1\nversion=3.0.3\n",
+        "services": "", "firewall": "", "disk": "",
+    }
+    scan = parse_remote_scan("203.0.113.9", outputs, files)
+    assert scan["domain"] == "panel.example.com"
+    assert scan["panel_url"] == "https://panel.example.com/panel-test"
+
+    # IP-режим: domain остаётся пустым, но ссылка ведёт на IP с путём панели.
+    ip_files = {
+        **files,
+        "/etc/systemd/system/tproxy-panel.service": (
+            'Environment="WEBPROXY_DOMAIN=203.0.113.9" "WEBPROXY_PANEL_PATH=/panel-ip"\n'
+        ),
+        "/etc/systemd/system/caddy.service.d/tproxy.conf": "",
+    }
+    ip_scan = parse_remote_scan("203.0.113.9", outputs, ip_files)
+    assert ip_scan["domain"] == ""
+    assert ip_scan["panel_url"] == "https://203.0.113.9/panel-ip"
 
 
 def test_diff_snapshots_versions_protocols_users():
@@ -1051,10 +1090,11 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
             "users": [{
                 "id": "u-direct", "name": "Александр", "protocol": "vless", "enabled": True,
                 "secret": "TOP-SECRET", "connection_id": "vless-direct", "device_secrets": ["x"],
+                "server_private_key": "AWG-PRIVATE-SECRET", "preshared_key": "PSK-SECRET",
             }],
             "subscriptions": [{
                 "id": "sub-1", "name": "Семья", "enabled": True, "token": "SUB-TOKEN-SECRET",
-                "max_devices": 2,
+                "max_devices": 2, "custom_id": "team",
                 "connections": [{"id": "vless-direct", "name": "VLESS", "protocol": "vless"}],
                 "devices": [{"id": "d1", "name": "iPhone", "revoked": False, "hwid_hash": "HWID-SECRET"}],
             }],
@@ -1076,7 +1116,8 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
             "nodes_file": str(nodes), "cascades_file": str(cascades),
         })
         blob = json.dumps(state, ensure_ascii=False)
-        for secret in ("TOP-SECRET", "SUB-TOKEN-SECRET", "HWID-SECRET", "ADV-SECRET", "NODE-TOKEN", "CASCADE-SECRET"):
+        for secret in ("TOP-SECRET", "SUB-TOKEN-SECRET", "HWID-SECRET", "ADV-SECRET", "NODE-TOKEN",
+                       "CASCADE-SECRET", "AWG-PRIVATE-SECRET", "PSK-SECRET"):
             assert secret not in blob
         assert state["domain"] == "panel.example.com"
         assert state["connections"][0]["name"] == "VLESS" and "advanced" not in state["connections"][0]
@@ -1086,12 +1127,67 @@ def test_panel_remote_helper_signs_session_and_calls_loopback(tmp_path):
         api_key = tmp_path / "api.key"
         api_key.write_text("api-secret", encoding="ascii")
         links = run({"action": "links", "users_file": str(users), "api_key_file": str(api_key)})
-        assert links["subscriptions"][0]["url"] == "https://panel.example.com/wpp-sub/SUB-TOKEN-SECRET"
+        assert links["subscriptions"][0]["url"] == "https://panel.example.com/wpp-sub/team/SUB-TOKEN-SECRET"
         assert links["profiles"]["u-1"]["link"] == "vless://secret-profile-link"
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_ssh_output_redaction_is_optional_for_panel_links(tmp_path, monkeypatch):
+    key = tmp_path / "id_test"
+    key.write_text("dummy-key", encoding="ascii")
+    client = SSHClient(
+        SSHConfig(host="127.0.0.1", user="root", auth_type="key", key_path=str(key)),
+        tmp_path,
+    )
+    token = "a" * 64
+    line = json.dumps({
+        "url": "https://panel.example.com/wpp-sub/" + token,
+        "link": "vless://profile-secret",
+    })
+    script = "print(" + repr(line) + ")"
+    monkeypatch.setattr(
+        client, "build_args",
+        lambda command, pty=False: [sys.executable, "-c", script],
+    )
+
+    masked = client.run("ignored-command", retries=1)
+    assert token not in masked and "wpp-sub/***" in masked
+
+    raw = client.run("ignored-command", retries=1, redact_output=False)
+    assert token in raw and "vless://profile-secret" in raw
+
+
+def test_panel_links_request_does_not_redact_helper_output(ctx, monkeypatch):
+    core = ctx.core
+    sid = connect_fixture_server(core)
+    token = "b" * 64
+    payload = {
+        "ok": True,
+        "subscriptions": [{
+            "id": "sub-1", "name": "Семья",
+            "url": "https://panel.example.com/wpp-sub/" + token,
+        }],
+        "profiles": {"u-1": {"link": "vless://profile-secret"}},
+    }
+
+    class LinksSSH:
+        def __init__(self):
+            self.kwargs = {}
+
+        def run(self, command, **kwargs):
+            self.kwargs = kwargs
+            return "WPP_PANEL_RESULT:" + json.dumps(payload)
+
+    fake = LinksSSH()
+    monkeypatch.setattr(core, "ssh_client_factory", lambda cfg: fake)
+    links = core.panel_links(sid)
+
+    assert links["subscriptions"][0]["url"].endswith("/" + token)
+    assert links["profiles"]["u-1"]["link"] == "vless://profile-secret"
+    assert fake.kwargs.get("redact_output") is False
 
 
 def test_wpp_commands_match_readme():

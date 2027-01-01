@@ -28,7 +28,12 @@ BASE_URL = REQUEST.get("base_url") or "http://127.0.0.1:8090"
 SENSITIVE = {
     "secret", "secrets", "token", "tokens", "password", "passwords", "passphrase",
     "hwid_hash", "device_secrets", "private_key", "privatekey", "api_key", "hash",
+    "session", "session_key", "credential", "credentials",
 }
+SENSITIVE_FRAGMENTS = (
+    "secret", "token", "password", "passwd", "passphrase", "private", "preshared",
+    "hwid", "api_key", "session", "credential",
+)
 
 
 def emit(value):
@@ -65,11 +70,25 @@ def panel_path():
     return service_env("WEBPROXY_PANEL_PATH")
 
 
+def panel_domain():
+    domain = service_env("WEBPROXY_DOMAIN").strip()
+    if not domain:
+        dropin = read_text("/etc/systemd/system/caddy.service.d/tproxy.conf")
+        match = re.search(r"(?m)^Environment=TPROXY_HOSTNAME=(.*)$", dropin)
+        domain = match.group(1).strip() if match else ""
+    return domain
+
+
+def is_sensitive_key(key):
+    name = str(key).lower()
+    return name in SENSITIVE or any(fragment in name for fragment in SENSITIVE_FRAGMENTS)
+
+
 def scrub(value, key=""):
-    if str(key).lower() in SENSITIVE:
+    if key and is_sensitive_key(key):
         return None
     if isinstance(value, dict):
-        return {k: scrub(v, k) for k, v in value.items() if str(k).lower() not in SENSITIVE}
+        return {k: scrub(v, k) for k, v in value.items() if not is_sensitive_key(k)}
     if isinstance(value, list):
         return [scrub(item) for item in value]
     return value
@@ -92,11 +111,7 @@ def collect_state():
         nodes_doc = nodes_doc.get("nodes", [])
     if not isinstance(nodes_doc, list):
         nodes_doc = []
-    domain = service_env("WEBPROXY_DOMAIN")
-    if not domain:
-        dropin = read_text("/etc/systemd/system/caddy.service.d/tproxy.conf")
-        match = re.search(r"(?m)^Environment=TPROXY_HOSTNAME=(.*)$", dropin)
-        domain = match.group(1).strip() if match else ""
+    domain = panel_domain()
     connections = []
     for item in connections_doc.get("connections", []) if isinstance(connections_doc.get("connections"), list) else []:
         if not isinstance(item, dict):
@@ -126,9 +141,13 @@ def collect_links():
     subscriptions = []
     for item in users_doc.get("subscriptions", []) if isinstance(users_doc.get("subscriptions"), list) else []:
         if isinstance(item, dict) and item.get("id") and item.get("token"):
+            custom = item.get("custom_id", "")
+            segment = custom + "/" if (
+                isinstance(custom, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", custom)
+            ) else ""
             subscriptions.append({
                 "id": str(item["id"]), "name": str(item.get("name", "")),
-                "url": "https://" + service_env("WEBPROXY_DOMAIN") + "/wpp-sub/" + str(item["token"]),
+                "url": "https://" + panel_domain() + "/wpp-sub/" + segment + str(item["token"]),
             })
     profiles = {}
     try:

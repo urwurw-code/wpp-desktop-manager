@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shlex
 import socket
 import ssl
 from datetime import datetime, timezone
@@ -191,6 +192,8 @@ paths = [
     '/etc/web-proxy-panel/ssh-cascades.json',
     '/var/lib/tproxy-panel/data.json',
     '/var/lib/tproxy-panel/nodes.json',
+    '/etc/systemd/system/tproxy-panel.service',
+    '/etc/systemd/system/caddy.service.d/tproxy.conf',
 ]
 out = {}
 for p in paths:
@@ -299,16 +302,58 @@ def _deep_find_domain(value) -> str:
     return ""
 
 
+def _unit_environment(text: str) -> dict[str, str]:
+    """Разбирает строки Environment= systemd-юнита (только чтение)."""
+    values: dict[str, str] = {}
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("Environment="):
+            continue
+        try:
+            tokens = shlex.split(line[len("Environment="):])
+        except ValueError:
+            tokens = line[len("Environment="):].split()
+        for token in tokens:
+            if "=" not in token:
+                continue
+            key, value = token.split("=", 1)
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                values[key] = value
+    return values
+
+
+def _panel_unit_config(files: dict[str, str]) -> tuple[str, str]:
+    """Возвращает (host, path) панели из systemd-юнита WPP 3.x."""
+    service = _unit_environment(files.get("/etc/systemd/system/tproxy-panel.service", ""))
+    caddy = _unit_environment(files.get("/etc/systemd/system/caddy.service.d/tproxy.conf", ""))
+    host = (service.get("WEBPROXY_DOMAIN") or caddy.get("TPROXY_HOSTNAME") or "").strip()
+    if host and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host):
+        host = ""
+    path = (service.get("WEBPROXY_PANEL_PATH") or "").strip()
+    if path and not re.fullmatch(r"/[A-Za-z0-9_./~-]*", path):
+        path = ""
+    return host.lower(), path
+
+
 def parse_inventory(files: dict[str, str]) -> dict:
     """Best-effort разбор JSON-файлов WPP. Никогда не сохраняет секреты."""
-    inventory = {"protocols": [], "users": [], "subscriptions": [], "nodes": [], "cascades": [], "domain": ""}
+    inventory = {
+        "protocols": [], "users": [], "subscriptions": [], "nodes": [], "cascades": [],
+        "domain": "", "panel_host": "", "panel_path": "",
+    }
     connections_doc = _json_or_none(files.get("/etc/web-proxy-panel/connections.json"))
     users_doc = _json_or_none(files.get("/etc/web-proxy-panel/users.json"))
     nodes_doc = _json_or_none(files.get("/etc/web-proxy-panel/nodes.json")) or _json_or_none(files.get("/var/lib/tproxy-panel/nodes.json"))
     cascades_doc = _json_or_none(files.get("/etc/web-proxy-panel/cascades.json"))
     data_doc = _json_or_none(files.get("/var/lib/tproxy-panel/data.json"))
-    if data_doc:
-        inventory["domain"] = _deep_find_domain(data_doc)
+    data_domain = _deep_find_domain(data_doc) if data_doc else ""
+    unit_host, panel_path = _panel_unit_config(files)
+    panel_host = unit_host or data_domain
+    # Домен для TLS/отображения: только имя хоста. IP-режим остаётся domain="".
+    domain = panel_host if re.match(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$", panel_host) else data_domain
+    inventory["domain"] = domain
+    inventory["panel_host"] = panel_host
+    inventory["panel_path"] = panel_path
     seen_protocols: set[str] = set()
     for row in _rows(connections_doc, "connections"):
         code = _map_remote_protocol(str(row.get("protocol", "")), row.get("config") if isinstance(row.get("config"), dict) else {})
@@ -508,7 +553,9 @@ def parse_remote_scan(
                 vartmp_mb = kb_from_df(parts[3])
     inventory = parse_inventory(files)
     domain = domain or inventory.get("domain", "")
-    panel_url = f"https://{domain}" if (domain and installed) else (f"https://{host}" if installed else "")
+    panel_host = inventory.get("panel_host", "") or domain or host
+    panel_path = inventory.get("panel_path", "")
+    panel_url = f"https://{panel_host}{panel_path}" if installed else ""
     latest = latest_version or ""
     warnings: list[str] = []
     if tmp_mb is not None and tmp_mb < 256:
@@ -529,7 +576,8 @@ def parse_remote_scan(
         "wpp_installed": installed, "wpp_version": version if installed else "",
         "latest_version": latest, "update_available": bool(installed and latest and version and latest != version),
         "install_paths": sorted(set(install_paths)), "services": services,
-        "domain": domain, "panel_url": panel_url, "cert": cert or {"valid": False, "issuer": "", "days_left": None, "subject": domain},
+        "domain": domain, "panel_host": panel_host, "panel_path": panel_path,
+        "panel_url": panel_url, "cert": cert or {"valid": False, "issuer": "", "days_left": None, "subject": domain},
         "tmp_free_mb": tmp_mb, "vartmp_free_mb": vartmp_mb, "disk_risk": bool(tmp_mb is not None and tmp_mb < 256),
         "firewall": {"backend": backend, "status": fw_status, "allowed": sorted(set(allowed))},
         "ports": ports, "warnings": warnings,

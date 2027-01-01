@@ -679,7 +679,13 @@ class Core:
         _emit(progress, "Запрос к панели WPP через SSH…")
         try:
             client = self._server_command_client(server)
-            output = client.run("python3 -", timeout=timeout, retries=1, stdin_data=script)
+            run_kwargs = {"timeout": timeout, "retries": 1, "stdin_data": script}
+            if request.get("action") == "links":
+                # Ссылки подписки — осознанная выдача секрета в GUI. Обычный
+                # SSH-транспорт маскирует wpp-sub/<token>, поэтому для этого
+                # запроса возвращаем строку без редакции (в журнал она не идёт).
+                run_kwargs["redact_output"] = False
+            output = client.run("python3 -", **run_kwargs)
         except SSHError as exc:
             raise OperationError(
                 "Не удалось выполнить операцию панели WPP: " + (str(exc).splitlines()[0][:240] if str(exc) else "SSH-ошибка"),
@@ -896,17 +902,6 @@ class Core:
         return self._panel_write(
             server_id, "/subscription-action", form,
             action=labels[operation], details=subscription_id, progress=progress,
-        )
-
-    def rename_subscription_device(self, server_id: str, subscription_id: str, device_id: str, name: str,
-                                   progress: Progress = None) -> dict:
-        name = (name or "").strip()
-        if not name or len(name) > 40:
-            raise OperationError("Имя устройства должно быть от 1 до 40 символов", code="validation")
-        return self._panel_write(
-            server_id, "/subscription-action",
-            {"operation": "rename-device", "id": subscription_id, "device_id": device_id, "name": name},
-            action="устройство подписки переименовано", details=subscription_id, progress=progress,
         )
 
     # -- прямые пользователи ----------------------------------------------

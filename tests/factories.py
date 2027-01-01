@@ -208,10 +208,10 @@ class FakeSSHClient:
         self._failed_tmp = False
 
     def run(self, command: str, timeout: int = 15, retries: int = 1, on_line=None,
-            stdin_data: str | None = None, pty: bool = False) -> str:
+            stdin_data: str | None = None, pty: bool = False, redact_output: bool = True) -> str:
         self.calls.append({
             "command": command, "stdin": stdin_data, "pty": pty,
-            "timeout": timeout, "retries": retries,
+            "timeout": timeout, "retries": retries, "redact_output": redact_output,
         })
         if command == connection_probe_command():
             return probe_output()

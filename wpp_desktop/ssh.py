@@ -210,12 +210,21 @@ class SSHClient:
         on_line: Callable[[str], None] | None = None,
         stdin_data: str | None = None,
         pty: bool = False,
+        redact_output: bool = True,
     ) -> str:
-        """Выполняет команду, возвращает stdout+stderr. Не буферизует пароли в логах."""
+        """Выполняет команду, возвращает stdout+stderr.
+
+        По умолчанию вывод редактируется. ``redact_output=False`` нужен только
+        для осознанной выдачи секретов в GUI (например, ссылок подписки):
+        такие строки не журналируются, ошибки/колбэки всё равно редактируются.
+        """
         last_error: Exception | None = None
         for attempt in range(max(1, retries)):
             try:
-                return self._run_once(command, timeout=timeout, on_line=on_line, stdin_data=stdin_data, pty=pty)
+                return self._run_once(
+                    command, timeout=timeout, on_line=on_line, stdin_data=stdin_data, pty=pty,
+                    redact_output=redact_output,
+                )
             except SSHError as exc:
                 last_error = exc
                 if attempt + 1 >= retries or not self._is_transient(exc):
@@ -233,7 +242,7 @@ class SSHClient:
         )
         return any(n in text for n in needles)
 
-    def _run_once(self, command: str, *, timeout: int, on_line, stdin_data, pty) -> str:
+    def _run_once(self, command: str, *, timeout: int, on_line, stdin_data, pty, redact_output: bool = True) -> str:
         args = self.build_args(command, pty=pty)
         creationflags = 0
         if sys.platform.startswith("win"):
@@ -301,11 +310,11 @@ class SSHClient:
                 continue
             if item is None:
                 break
-            safe = redact(item)
+            safe = redact(item) if redact_output else item
             lines.append(safe)
             if on_line:
                 try:
-                    on_line(safe)
+                    on_line(safe if redact_output else redact(safe))
                 except Exception:
                     pass
         if timed_out:
@@ -314,7 +323,10 @@ class SSHClient:
             except OSError:
                 pass
             thread.join(timeout=2)
-            raise SSHError(f"SSH-команда не завершилась за {timeout} с", output="\n".join(lines[-30:]))
+            error_output = "\n".join(
+                lines[-30:] if redact_output else [redact(line) for line in lines[-30:]]
+            )
+            raise SSHError(f"SSH-команда не завершилась за {timeout} с", output=error_output)
         try:
             code = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -329,17 +341,18 @@ class SSHClient:
                 break
             if item is None:
                 break
-            safe = redact(item)
+            safe = redact(item) if redact_output else item
             lines.append(safe)
             if on_line:
                 try:
-                    on_line(safe)
+                    on_line(safe if redact_output else redact(safe))
                 except Exception:
                     pass
         output = "\n".join(lines)
         if code != 0:
-            msg = self._friendly_error(code, output)
-            raise SSHError(msg, code=code, output=output)
+            error_output = output if redact_output else "\n".join(redact(line) for line in lines)
+            msg = self._friendly_error(code, error_output)
+            raise SSHError(msg, code=code, output=error_output)
         return output
 
     def _friendly_error(self, code: int, output: str) -> str:

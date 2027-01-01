@@ -16,7 +16,7 @@ from wpp_desktop.discovery import connection_checks
 from wpp_desktop.pages.assistant import AssistantPage
 from wpp_desktop.pages.install import InstallPage
 from wpp_desktop.panel_dialogs import (
-    CascadeDialog, ConnectionDialog, DirectAccountDialog, NodeAddDialog, SubscriptionDialog,
+    AccessLinkDialog, CascadeDialog, ConnectionDialog, DirectAccountDialog, NodeAddDialog, SubscriptionDialog,
 )
 from wpp_desktop.theme import palette
 from wpp_desktop.wizard_connect import ConnectWizard
@@ -168,6 +168,12 @@ def test_panel_dialogs_collect_real_wpp_parameters(qapp, ctx):
     assert values["failover_enabled"] is False
     new_sub = SubscriptionDialog(None, connections=SAMPLE_CONNECTIONS)
     assert set(new_sub.values()["connection_ids"]) == {"vless-direct", "hysteria-primary"}
+    manual_sub = SubscriptionDialog(
+        None, connections=SAMPLE_CONNECTIONS,
+        subscription={"id": "sub-2", "name": "Ручные", "max_devices": 0, "enabled": True,
+                      "connections": [{"id": "vless-direct"}, {"id": "web-primary"}]},
+    )
+    assert set(manual_sub.values()["connection_ids"]) == {"vless-direct", "web-primary"}
 
     account = DirectAccountDialog(None, connections=SAMPLE_CONNECTIONS)
     account.name_edit.setText("Телефон")
@@ -190,6 +196,21 @@ def test_panel_dialogs_collect_real_wpp_parameters(qapp, ctx):
     node = NodeAddDialog(None)
     node.token_edit.setText("wppnode1-token")
     assert node.values() == {"connection_token": "wppnode1-token"}
+
+    awg_config = (
+        "[Interface]\nPrivateKey = test-private-key\n"
+        "[Peer]\nPresharedKey = test-preshared-key\nEndpoint = panel.example.com:52000\n"
+    )
+    awg_dialog = AccessLinkDialog(
+        None, title="Ключ пользователя WPP", name="AWG", link=awg_config,
+    )
+    assert hasattr(awg_dialog.link_edit, "toPlainText")
+    assert awg_dialog.link_edit.toPlainText() == awg_config
+    short_link = "https://panel.example.com/wpp-sub/" + "a" * 64
+    link_dialog = AccessLinkDialog(
+        None, title="Ссылка подписки WPP", name="Семья", link=short_link,
+    )
+    assert link_dialog.link_edit.text() == short_link
 
     cascade_connections = [{
         "id": "vless-direct", "name": "VLESS", "protocol": "vless", "enabled": True,
@@ -294,6 +315,119 @@ def test_panel_page_actions_wire_dialogs_to_core(window, ctx, qapp, monkeypatch)
     assert requests[-1]["endpoint"] == "/node-action"
     assert requests[-1]["form"]["connection_token"] == "wppnode1-token"
     assert "wppnode1-token" not in json.dumps(ctx.core.db.logs(200), ensure_ascii=False)
+
+
+def test_panel_page_uses_remote_ids_for_imported_rows(window, ctx, qapp, monkeypatch):
+    import wpp_desktop.pages.panel as panel_module
+    from types import SimpleNamespace
+
+    core = ctx.core
+    sid = connect_fixture_server(core)
+    window.navigate("panel", {})
+    settle(qapp, rounds=3)
+    page = window.pages["panel"]
+    requests = []
+
+    def fake_remote(server_id, request, progress=None, timeout=240):
+        requests.append(request)
+        return {"ok": True}
+
+    monkeypatch.setattr(core, "_panel_remote", fake_remote)
+    monkeypatch.setattr(core, "scan_server", lambda server_id, progress=None: sample_scan())
+
+    user = next(u for u in core.db.users(sid) if not u.get("subscription_id"))
+    sub = core.db.subscriptions(sid)[0]
+    remote_user = page._remote_row_id(user)
+    remote_sub = page._remote_row_id(sub)
+    assert ":imported:" in user["id"] and ":imported:" in sub["id"]
+    assert remote_user and remote_user != user["id"]
+    assert remote_sub and remote_sub != sub["id"]
+
+    class FakeOperationDialog:
+        def __init__(self, parent, *, fn, success_text, **kwargs):
+            self.fn = fn
+            self.result = None
+
+        def exec(self):
+            self.result = self.fn(lambda *_: None)
+            return 1
+
+    monkeypatch.setattr(panel_module, "OperationDialog", FakeOperationDialog)
+    monkeypatch.setattr(
+        panel_module.QInputDialog, "getText",
+        staticmethod(lambda *args, **kwargs: ("Новое имя", True)),
+    )
+    monkeypatch.setattr(page, "confirm", lambda *args, **kwargs: True)
+
+    page._edit_direct_user(user)
+    assert requests[-1]["endpoint"] == "/client-action"
+    assert requests[-1]["form"] == {
+        "kind": "direct", "id": remote_user, "operation": "rename", "name": "Новое имя",
+    }
+    page._toggle_direct_user(user)
+    assert requests[-1]["form"]["operation"] == "state" and requests[-1]["form"]["id"] == remote_user
+    page._delete_direct_user(user)
+    assert requests[-1]["endpoint"] == "/delete-user" and requests[-1]["form"] == {"id": remote_user}
+
+    state = {
+        "connections": SAMPLE_CONNECTIONS, "nodes": [], "users": [],
+        "subscriptions": [{
+            "id": remote_sub, "name": sub["name"], "max_devices": sub.get("max_devices", 0),
+            "enabled": True, "connections": [], "failover_enabled": True,
+        }],
+    }
+    monkeypatch.setattr(core, "panel_state", lambda server_id: state)
+
+    class FakeSubscriptionDialog:
+        DialogCode = SimpleNamespace(Accepted=1)
+
+        def __init__(self, parent, *, connections, subscription=None):
+            self.subscription = subscription
+
+        def exec(self):
+            return 1
+
+        def values(self):
+            return {
+                "subscription_id": "", "name": "Новая подписка", "max_devices": 1,
+                "connection_ids": ["vless-direct"], "failover_enabled": True,
+            }
+
+    monkeypatch.setattr(panel_module, "SubscriptionDialog", FakeSubscriptionDialog)
+    page._edit_subscription(sub)
+    assert requests[-1]["endpoint"] == "/subscription-action"
+    assert requests[-1]["form"]["operation"] == "update"
+    assert requests[-1]["form"]["id"] == remote_sub
+
+    page._toggle_subscription(sub)
+    assert requests[-1]["form"]["operation"] == "toggle" and requests[-1]["form"]["id"] == remote_sub
+    page._rotate_subscription(sub)
+    assert requests[-1]["form"]["operation"] == "rotate" and requests[-1]["form"]["id"] == remote_sub
+    page._delete_subscription(sub)
+    assert requests[-1]["form"]["operation"] == "delete" and requests[-1]["form"]["id"] == remote_sub
+
+    links = {
+        "subscriptions": [{"id": remote_sub, "url": "https://panel.example.com/wpp-sub/SUB-TOKEN"}],
+        "profiles": {remote_user: {"link": "vless://remote-profile-link"}},
+    }
+    monkeypatch.setattr(core, "panel_links", lambda server_id: links)
+
+    class FakeLinkDialog:
+        captured: list[dict] = []
+        DialogCode = SimpleNamespace(Accepted=1)
+
+        def __init__(self, parent, **kwargs):
+            self.kwargs = kwargs
+            FakeLinkDialog.captured.append(kwargs)
+
+        def exec(self):
+            return 1
+
+    monkeypatch.setattr(panel_module, "AccessLinkDialog", FakeLinkDialog)
+    page._show_direct_link(user)
+    assert FakeLinkDialog.captured[-1]["link"] == "vless://remote-profile-link"
+    page._show_subscription_link(sub)
+    assert FakeLinkDialog.captured[-1]["link"] == "https://panel.example.com/wpp-sub/SUB-TOKEN"
 
 
 def test_connect_existing_wizard_auto_flow(ctx, qapp, monkeypatch):
