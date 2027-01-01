@@ -212,6 +212,17 @@ class Database:
         with self._lock:
             self.conn.close()
 
+    def snapshot_to(self, destination: str | Path) -> None:
+        """Создаёт согласованный снимок SQLite для резервной копии."""
+        path = Path(destination)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            target = sqlite3.connect(str(path))
+            try:
+                self.conn.backup(target)
+            finally:
+                target.close()
+
     # -- низкоуровневые операции ------------------------------------------
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         with self._lock:

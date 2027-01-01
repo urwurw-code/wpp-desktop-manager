@@ -53,6 +53,13 @@ def run(argv: list[str] | None = None) -> int:
                 for _ in range(3):
                     app.processEvents()
                     time.sleep(0.02)
+            # Проверяем в собранном exe не только импорт cryptography, но и
+            # реальное создание/восстановление полной копии во временном профиле.
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix="wpp-smoke-backup-") as smoke_dir:
+                smoke_backup = Path(smoke_dir) / "profile.wppbackup"
+                ctx.core.create_full_backup(smoke_backup, "smoke-backup-password")
+                ctx.core.restore_full_backup(smoke_backup, "smoke-backup-password")
             print("WPP Desktop Manager smoke: OK")
             window.close()
             return 0

@@ -102,6 +102,14 @@ def main() -> int:
         settle(app, rounds=4)
         shot(window, title)
 
+    # Настройки → Конфигурация и данные: карточка полной резервной копии профиля.
+    window.navigate("settings", {})
+    settle(app, rounds=3)
+    settings_page = window.pages["settings"]
+    settings_page.nav.setCurrentRow(4)
+    settle(app, rounds=4)
+    shot(window, "09b-settings-full-backup.png")
+
     # Панель: инвентаризация только для чтения.
     window.navigate("panel", {})
     settle(app, rounds=4)

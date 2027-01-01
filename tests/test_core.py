@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import http.server
 import json
+import shutil
 import subprocess
 import sys
 import threading
@@ -460,6 +461,298 @@ def test_backup_is_gzip_and_can_be_exported(ctx, tmp_path):
     assert dest.is_file() and Path(saved) == dest
     with pytest.raises(OperationError):
         core.export_backup("missing", tmp_path / "x.tar.gz")
+
+
+def test_full_backup_transfers_profile_secrets_and_local_backups(tmp_path):
+    source = Core(tmp_path / "source")
+    target = None
+    try:
+        sid = connect_fixture_server(source)
+        source.secrets.set("ai_api_key", "app", "sk-full-backup-secret")
+        source.secrets.set("telegram_token", "app", "123456:telegram-secret")
+        source.secrets.set("panel_password", sid, "panel-secret-full")
+        source.db.set_setting("profile_name", "Перенос")
+        source.db.set_setting("theme", "light")
+        source.db.set_setting("language", "en")
+        source.db.set_setting("notifications_telegram", True)
+        source.db.set_setting("telegram_chat", "123456")
+        source.db.add_assistant_message("user", "Переносимый чат")
+        source.db.add_assistant_message("assistant", "Ответ из старого профиля")
+        source.log("Контрольная запись", details="Для проверки переноса")
+        source.ssh_client_factory = lambda cfg: FakeSSHClient(backup_payload=b"local-backup-body")
+        local_backup = source.create_backup(sid, kind="manual")
+        (source.data_dir / "known_hosts").write_text(
+            "source.example.com ssh-ed25519 AAAASOURCEKEY\n", encoding="utf-8"
+        )
+        source_counts = {
+            "protocols": len(source.db.protocols(sid)),
+            "users": len(source.db.users(sid)),
+            "subscriptions": len(source.db.subscriptions(sid)),
+            "nodes": len(source.db.nodes(sid)),
+            "cascades": len(source.db.cascades(sid)),
+        }
+        source_server = source.server(sid)
+        destination = tmp_path / "exports" / "profile.wppbackup"
+        created = source.create_full_backup(destination, "backup-pass-1234")
+        assert created["servers"] == 1
+        assert created["secrets"] == 4
+        assert created["backup_files"] == 1
+        assert created["path"] == str(destination.resolve())
+        raw = destination.read_bytes()
+        for value in (
+            TEST_PASSWORD, "sk-full-backup-secret", "123456:telegram-secret",
+            "panel-secret-full", "local-backup-body", "Переносимый чат",
+        ):
+            assert value.encode("utf-8") not in raw
+
+        source.db.close()
+        shutil.rmtree(source.data_dir)
+        assert not Path(local_backup["path"]).exists()
+
+        target = Core(tmp_path / "target")
+        target.db.set_setting("profile_name", "Старое имя")
+        target.secrets.set("ai_api_key", "app", "old-target-key")
+        target.db.add_log("Старый журнал")
+        target.db.add_assistant_message("user", "Старый чат")
+        (target.data_dir / "known_hosts").write_text(
+            "target.example.com ssh-rsa AAAAOLDKEY\n", encoding="utf-8"
+        )
+
+        restored = target.restore_full_backup(destination, "backup-pass-1234")
+        assert restored["servers"] == 1 and restored["secrets"] == 4
+        assert restored["backup_files"] == 1
+        assert restored["source_had_master_password"] is False
+
+        server = target.server(sid)
+        assert server["name"] == source_server["name"]
+        assert server["host"] == source_server["host"]
+        for table, expected in source_counts.items():
+            assert len(getattr(target.db, table)(sid)) == expected
+
+        assert target.secrets.get("ssh_password", sid) == TEST_PASSWORD
+        assert target.secrets.get("ai_api_key", "app") == "sk-full-backup-secret"
+        assert target.secrets.get("telegram_token", "app") == "123456:telegram-secret"
+        assert target.secrets.get("panel_password", sid) == "panel-secret-full"
+        assert target.secrets.has_master_password is False
+        assert target.setting("profile_name") == "Перенос"
+        assert target.setting("theme") == "light" and target.setting("language") == "en"
+        assert target.setting("notifications_telegram") is True
+
+        logs = target.db.logs(1000)
+        actions = [row["action"] for row in logs]
+        assert "Контрольная запись" in actions
+        assert any("Профиль восстановлен из полной копии" in action for action in actions)
+        assert "Старый журнал" not in actions
+        messages = [row["content"] for row in target.db.assistant_messages()]
+        assert messages == ["Переносимый чат", "Ответ из старого профиля"]
+
+        backup_rows = target.db.backups()
+        assert len(backup_rows) == 1 and backup_rows[0]["id"] == local_backup["id"]
+        restored_path = Path(backup_rows[0]["path"])
+        assert restored_path.is_file()
+        assert gzip.decompress(restored_path.read_bytes()) == b"local-backup-body"
+        assert target.data_dir.resolve() in restored_path.resolve().parents
+        assert restored_path.name == Path(local_backup["path"]).name
+        assert str(restored_path) != str(Path(local_backup["path"]))
+
+        known_hosts = (target.data_dir / "known_hosts").read_text(encoding="utf-8")
+        assert "source.example.com ssh-ed25519 AAAASOURCEKEY" in known_hosts
+        assert "target.example.com ssh-rsa AAAAOLDKEY" in known_hosts
+
+        raw_secret = target.db.one(
+            "SELECT value FROM secrets WHERE name=? AND owner_id=?",
+            ("ssh_password", sid),
+        )["value"]
+        assert TEST_PASSWORD.encode("utf-8") not in bytes(raw_secret)
+        assert bytes(raw_secret)[:1] == b"S"
+
+        profile_dir = target.data_dir
+        target.db.close()
+        target = Core(profile_dir)
+        assert target.secrets.get("ai_api_key", "app") == "sk-full-backup-secret"
+        assert target.secrets.get("ssh_password", sid) == TEST_PASSWORD
+        assert target.server(sid)["name"] == source_server["name"]
+    finally:
+        if target is not None:
+            target.db.close()
+        try:
+            source.db.close()
+        except Exception:
+            pass
+
+
+def test_full_backup_rejects_bad_password_damage_and_nonempty_target(tmp_path):
+    source = Core(tmp_path / "source")
+    locked = None
+    target = None
+    try:
+        connect_fixture_server(source)
+        source.secrets.set("ai_api_key", "app", "secret-for-validation")
+        destination = tmp_path / "profile.wppbackup"
+        with pytest.raises(OperationError) as info:
+            source.create_full_backup(destination, "short")
+        assert info.value.code == "validation" and not destination.exists()
+        with pytest.raises(OperationError) as info:
+            source.create_full_backup(source.data_dir / "inside.wppbackup", "backup-pass-1234")
+        assert info.value.code == "validation"
+        assert not (source.data_dir / "inside.wppbackup").exists()
+        source.create_full_backup(destination, "backup-pass-1234")
+        valid = destination.read_bytes()
+
+        target = Core(tmp_path / "target")
+        with pytest.raises(OperationError) as info:
+            target.restore_full_backup(destination, "wrong-password")
+        assert info.value.code == "decrypt_failed" and target.servers() == []
+        with pytest.raises(OperationError) as info:
+            target.restore_full_backup(destination, "")
+        assert info.value.code == "validation" and target.servers() == []
+
+        truncated = tmp_path / "truncated.wppbackup"
+        truncated.write_bytes(valid[:-12])
+        with pytest.raises(OperationError) as info:
+            target.restore_full_backup(truncated, "backup-pass-1234")
+        assert info.value.code == "decrypt_failed" and target.servers() == []
+
+        damaged = tmp_path / "damaged.wppbackup"
+        broken = bytearray(valid)
+        broken[-1] ^= 0x40
+        damaged.write_bytes(bytes(broken))
+        with pytest.raises(OperationError) as info:
+            target.restore_full_backup(damaged, "backup-pass-1234")
+        assert info.value.code == "decrypt_failed" and target.servers() == []
+
+        not_backup = tmp_path / "not-a-backup.wppbackup"
+        not_backup.write_bytes(b"not a backup file")
+        with pytest.raises(OperationError) as info:
+            target.restore_full_backup(not_backup, "backup-pass-1234")
+        assert info.value.code == "invalid_format" and target.servers() == []
+
+        existing_id = connect_fixture_server(target, name="Существующий", host="203.0.113.43")
+        with pytest.raises(OperationError) as info:
+            target.restore_full_backup(destination, "backup-pass-1234")
+        assert info.value.code == "not_empty"
+        assert target.server(existing_id)["host"] == "203.0.113.43"
+        assert target.secrets.get("ssh_password", existing_id) == TEST_PASSWORD
+
+        locked = Core(tmp_path / "locked-target")
+        locked.secrets.set("ssh_password", "srv-locked", "locked-secret")
+        locked.secrets.set_master_password("target-master-1234")
+        with pytest.raises(OperationError) as info:
+            locked.restore_full_backup(destination, "backup-pass-1234")
+        assert info.value.code == "master_password_set"
+        assert locked.servers() == [] and locked.secrets.has_master_password is True
+    finally:
+        if target is not None:
+            target.db.close()
+        if locked is not None:
+            locked.db.close()
+        source.db.close()
+
+
+def test_full_backup_transfers_ssh_keys_without_source_master_password(tmp_path):
+    source = Core(tmp_path / "source")
+    target = None
+    key_source = tmp_path / "outside-keys" / "id_ed25519"
+    key_source.parent.mkdir(parents=True)
+    key_content = "-----BEGIN OPENSSH PRIVATE KEY-----\nTESTKEYMATERIAL\n-----END OPENSSH PRIVATE KEY-----\n"
+    key_source.write_text(key_content, encoding="utf-8")
+    try:
+        sid = connect_fixture_server(source)
+        server = source.server(sid)
+        source.update_server_record(
+            sid, name=server["name"], host=server["host"], ssh_port=server["ssh_port"],
+            ssh_user=server["ssh_user"], auth_type="key", key_path=str(key_source),
+            passphrase="key-passphrase-123", management_mode="manage",
+        )
+        source.secrets.set("ai_api_key", "app", "sk-key-profile")
+        source.secrets.set_master_password("source-master-1234")
+        source.secrets._password_key = None
+        with pytest.raises(OperationError) as info:
+            source.create_full_backup(tmp_path / "locked.wppbackup", "backup-pass-1234")
+        assert info.value.code == "locked"
+        assert source.secrets.verify_password("source-master-1234")
+
+        missing_key = tmp_path / "id_ed25519.missing"
+        key_source.rename(missing_key)
+        with pytest.raises(OperationError) as info:
+            source.create_full_backup(tmp_path / "missing.wppbackup", "backup-pass-1234")
+        assert info.value.code == "missing_ssh_key"
+        assert not (tmp_path / "missing.wppbackup").exists()
+        missing_key.rename(key_source)
+
+        destination = tmp_path / "with-key.wppbackup"
+        created = source.create_full_backup(destination, "backup-pass-1234")
+        assert created["source_had_master_password"] is True and created["ssh_keys"] == 1
+        assert key_content.encode("utf-8") not in destination.read_bytes()
+
+        source.db.close()
+        shutil.rmtree(source.data_dir)
+        key_source.unlink()
+
+        target = Core(tmp_path / "target")
+        restored = target.restore_full_backup(destination, "backup-pass-1234")
+        assert restored["source_had_master_password"] is True
+        assert restored["ssh_keys"] == 1
+        assert target.secrets.has_master_password is False
+        restored_server = target.server(sid)
+        assert restored_server["auth_type"] == "key"
+        restored_key = Path(restored_server["key_path"])
+        assert restored_key.is_file()
+        assert target.data_dir.resolve() in restored_key.resolve().parents
+        assert restored_key.read_text(encoding="utf-8") == key_content
+        assert target.secrets.get("ssh_key_passphrase", sid) == "key-passphrase-123"
+        assert target.secrets.get("ai_api_key", "app") == "sk-key-profile"
+    finally:
+        if target is not None:
+            target.db.close()
+        try:
+            source.db.close()
+        except Exception:
+            pass
+
+
+def test_full_backup_restore_rolls_back_on_secret_encryption_failure(tmp_path, monkeypatch):
+    source = Core(tmp_path / "source")
+    target = None
+    try:
+        sid = connect_fixture_server(source)
+        source.secrets.set("ai_api_key", "app", "sk-rollback-profile")
+        source.ssh_client_factory = lambda cfg: FakeSSHClient(backup_payload=b"rollback-local-backup")
+        source.create_backup(sid, kind="manual")
+        destination = tmp_path / "rollback.wppbackup"
+        source.create_full_backup(destination, "backup-pass-1234")
+        source.db.close()
+
+        target = Core(tmp_path / "target")
+        target.db.set_setting("profile_name", "Не менять")
+        target.db.add_log("Старый журнал")
+        target.secrets.set("ai_api_key", "app", "old-target-key")
+        original_set = target.secrets.set
+        calls = {"count": 0}
+
+        def failing_set(name, owner_id, value):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise RuntimeError("simulated secret encryption failure")
+            return original_set(name, owner_id, value)
+
+        monkeypatch.setattr(target.secrets, "set", failing_set)
+        with pytest.raises(OperationError) as info:
+            target.restore_full_backup(destination, "backup-pass-1234")
+        assert info.value.code == "restore_failed"
+        assert target.servers() == []
+        assert target.db.backups() == []
+        assert target.setting("profile_name") == "Не менять"
+        assert target.secrets.get("ai_api_key", "app") == "old-target-key"
+        assert any("Старый журнал" in row["action"] for row in target.db.logs(100))
+        assert list((target.data_dir / "backups").rglob("*.tar.gz")) == []
+    finally:
+        if target is not None:
+            target.db.close()
+        try:
+            source.db.close()
+        except Exception:
+            pass
 
 
 @pytest.mark.parametrize("plain,expected", [

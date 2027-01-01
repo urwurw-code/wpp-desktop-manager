@@ -14,12 +14,13 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..config import APP_NAME, REPO_URL
-from ..dialogs import MessageDialog, _field_label, _form
+from ..dialogs import MessageDialog, OperationDialog, _field_label, _form
 from ..i18n import set_language
 from ..icons import icon
+from ..profile_backup import BACKUP_EXTENSION
 from ..security import SecretStoreError, ValidationError
 from ..theme import palette
-from ..widgets import Badge, Banner, Card, IconTile, PageHeader, button, label
+from ..widgets import Badge, Banner, Card, IconTile, PageHeader, button, format_bytes_human, label
 from ..workers import FunctionWorker
 from .base import BasePage
 
@@ -111,6 +112,106 @@ class MasterPasswordDialog(QDialog):
         self.error_label.setVisible(True)
 
 
+class BackupPasswordDialog(QDialog):
+    """Пароль для создания или открытия полной резервной копии профиля."""
+
+    def __init__(self, parent, *, restore: bool = False):
+        super().__init__(parent)
+        self.restore = restore
+        self.password_value = ""
+        self.setWindowTitle(
+            "Пароль полной резервной копии" if restore else "Защитите полную резервную копию"
+        )
+        self.setModal(True)
+        self.setMinimumWidth(560)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 22, 24, 20)
+        outer.setSpacing(12)
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(IconTile("key", "accent", 44, 21), 0, Qt.AlignmentFlag.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        col.addWidget(label(
+            "Пароль полной резервной копии" if restore else "Защитите полную резервную копию",
+            "h2",
+        ))
+        col.addWidget(label(
+            "Введите пароль, который был задан при создании файла. Он не связан с мастер-паролем приложения."
+            if restore else
+            "Придумайте пароль для этого файла. Он не сохраняется в приложении; без него восстановить копию невозможно.",
+            "muted", wrap=True,
+        ))
+        head.addLayout(col, 1)
+        outer.addLayout(head)
+        form = _form()
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setMaxLength(1024)
+        self.password_edit.setPlaceholderText(
+            "Пароль резервной копии" if restore else "Не короче 8 символов"
+        )
+        form.addRow(_field_label("Пароль" if restore else "Пароль файла"), self.password_edit)
+        self.confirm_edit: QLineEdit | None = None
+        if not restore:
+            self.confirm_edit = QLineEdit()
+            self.confirm_edit.setEchoMode(QLineEdit.EchoMode.Password)
+            self.confirm_edit.setMaxLength(1024)
+            self.confirm_edit.setPlaceholderText("Повторите пароль")
+            form.addRow(_field_label("Повторите пароль"), self.confirm_edit)
+        outer.addLayout(form)
+        outer.addWidget(Banner(
+            "Пароль мастер-хранилища не нужен. Этот пароль защищает только файл резервной копии; "
+            "забытый пароль восстановить нельзя."
+            if restore else
+            "Файл содержит доступы и SSH-ключи. Передавайте его только по защищённому каналу и не "
+            "забывайте пароль: восстановить его невозможно. Мастер-пароль приложения не требуется.",
+            "info" if restore else "warn",
+            icon_name="shield",
+        ))
+        self.error_label = QLabel("")
+        self.error_label.setStyleSheet(f"color: {palette()['danger']};")
+        self.error_label.setWordWrap(True)
+        self.error_label.setVisible(False)
+        outer.addWidget(self.error_label)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = button("Отмена", variant="secondary")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        self.save_button = button(
+            "Открыть копию" if restore else "Создать копию",
+            icon_name="key", variant="primary",
+        )
+        self.save_button.setDefault(True)
+        self.save_button.clicked.connect(self._save)
+        row.addWidget(self.save_button)
+        outer.addLayout(row)
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(60, self.password_edit.setFocus)
+
+    def _save(self) -> None:
+        password = self.password_edit.text()
+        if not password:
+            self._error("Введите пароль резервной копии")
+            return
+        if len(password) < 8:
+            self._error("Пароль резервной копии должен содержать не менее 8 символов")
+            return
+        if self.confirm_edit is not None and password != self.confirm_edit.text():
+            self._error("Пароли не совпадают")
+            return
+        self.password_value = password
+        self.accept()
+
+    def password(self) -> str:
+        return self.password_value or self.password_edit.text()
+
+    def _error(self, text: str) -> None:
+        self.error_label.setText(text)
+        self.error_label.setVisible(True)
+
+
 class SettingsPage(BasePage):
     def __init__(self, ctx, parent: QWidget | None = None):
         super().__init__(ctx, parent)
@@ -146,7 +247,11 @@ class SettingsPage(BasePage):
             self.nav.addItem(item)
         self.nav.currentRowChanged.connect(self._nav_changed)
         side_card.body.addWidget(self.nav, 1)
-        note = label("Изменения сохраняются по кнопке в каждом разделе. Секреты в экспорт не попадают.", "small", wrap=True)
+        note = label(
+            "Изменения сохраняются по кнопке в каждом разделе. Секреты попадают только "
+            "в полную резервную копию, защищённую паролем.",
+            "small", wrap=True,
+        )
         side_card.body.addWidget(note)
         content.addWidget(side_card)
         self.stack = QStackedWidget()
@@ -510,11 +615,44 @@ class SettingsPage(BasePage):
     # ------------------------------------------------------------------
     def _config_section(self) -> QWidget:
         def build(lay: QVBoxLayout) -> None:
+            full = Card(margins=(18, 14, 18, 14), spacing=8)
+            full.body.addWidget(label("Полная резервная копия профиля", "h3"))
+            full.body.addWidget(label(
+                "Один файл .wppbackup со всем профилем: серверы, пароли и токены, SSH-ключи, "
+                "настройки, импортированная инвентаризация, журнал и локальные резервные копии. "
+                "Файл зашифрован отдельным паролем (PBKDF2 + ChaCha20-Poly1305).",
+                "muted", wrap=True,
+            ))
+            frow = QHBoxLayout()
+            frow.setSpacing(8)
+            self.create_full_backup_button = button(
+                "Создать полную резервную копию", icon_name="save", variant="primary"
+            )
+            self.create_full_backup_button.clicked.connect(self._create_full_backup)
+            frow.addWidget(self.create_full_backup_button)
+            self.restore_full_backup_button = button(
+                "Восстановить из полной копии", icon_name="download", variant="secondary"
+            )
+            self.restore_full_backup_button.clicked.connect(self._restore_full_backup)
+            frow.addWidget(self.restore_full_backup_button)
+            frow.addStretch(1)
+            full.body.addLayout(frow)
+            full.body.addWidget(label(
+                "Для переноса на другой ПК установите чистую версию приложения и выберите "
+                "«Восстановить из полной копии». Восстановление возможно только в профиль без "
+                "серверов и без мастер-пароля. Доступы будут заново зашифрованы средствами "
+                "нового ПК; мастер-пароль исходного профиля не переносится.",
+                "small", wrap=True,
+            ))
+            lay.addWidget(full)
+
             transfer = Card(margins=(18, 14, 18, 14), spacing=8)
             transfer.body.addWidget(label("Экспорт и импорт конфигурации", "h3"))
             transfer.body.addWidget(label(
-                "Экспортируются серверы, импортированная инвентаризация, история обновлений, настройки интерфейса и AI (без ключей). "
-                "Пароли, приватные ключи, токены и резервные копии в файл не входят. После импорта на другом компьютере доступы к реальным VPS нужно ввести заново.",
+                "Лёгкий JSON без секретов: серверы, импортированная инвентаризация, история "
+                "обновлений, настройки интерфейса и AI (без ключей). Пароли, приватные ключи, "
+                "токены и резервные копии в него не входят. Для полного переноса используйте "
+                "резервную копию выше.",
                 "muted", wrap=True,
             ))
             row = QHBoxLayout(); row.setSpacing(8)
@@ -555,6 +693,178 @@ class SettingsPage(BasePage):
             backups.body.addLayout(brow)
             lay.addWidget(backups)
         return self._scroll_page("Конфигурация и данные", "Перенос профиля между компьютерами, срок хранения журнала и локальные резервные копии.", build)
+
+    def _full_backup_default_path(self) -> str:
+        from datetime import datetime
+        base = Path.home() / "Documents"
+        if not base.is_dir():
+            base = Path.home()
+        return str(base / f"wpp-desktop-full-backup-{datetime.now().strftime('%Y%m%d-%H%M')}{BACKUP_EXTENSION}")
+
+    def _is_inside_profile(self, path: Path) -> bool:
+        try:
+            path.expanduser().resolve().relative_to(self.core.data_dir.expanduser().resolve())
+            return True
+        except (ValueError, OSError):
+            return False
+
+    def _ask_backup_password(self, *, restore: bool) -> str:
+        dialog = BackupPasswordDialog(self, restore=restore)
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return ""
+            return dialog.password()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+
+    def _create_full_backup(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Создать полную резервную копию", self._full_backup_default_path(),
+            f"Полная резервная копия WPP (*{BACKUP_EXTENSION})",
+        )
+        if not path:
+            return
+        destination = Path(path).expanduser()
+        if destination.suffix.lower() != BACKUP_EXTENSION:
+            with_extension = destination.with_name(destination.name + BACKUP_EXTENSION)
+            if with_extension.exists():
+                if not self.confirm(
+                    "Файл уже существует",
+                    f"Файл «{with_extension.name}» уже есть. Заменить его новой полной резервной копией?",
+                    confirm_text="Перезаписать", tone="warn", icon_name="alert",
+                ):
+                    return
+            destination = with_extension
+        if self._is_inside_profile(destination):
+            self.error(
+                "Выберите другое место",
+                f"Файл полной копии нельзя сохранять внутри папки профиля приложения "
+                f"({self.core.data_dir}). Иначе копия попадёт сама в себя. Выберите папку вне профиля.",
+            )
+            return
+        password = self._ask_backup_password(restore=False)
+        if not password:
+            return
+        dialog = OperationDialog(
+            self, title="Полная резервная копия", icon_name="save", tone="blue",
+            description=(
+                f"Файл: {destination.name}. Серверы, доступы, SSH-ключи, настройки, инвентаризация, "
+                "журнал и локальные резервные копии будут упакованы и зашифрованы. "
+                "Храните файл и пароль в защищённом месте."
+            ),
+            fn=lambda progress: self.core.create_full_backup(destination, password, progress=progress),
+            success_text="Полная резервная копия создана",
+        )
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        password = ""
+        result = dialog.result
+        if not result:
+            return
+        self.ctx.data_changed.emit("logs")
+        self.toast(f"Полная копия создана: {destination.name}", "success")
+        self.message(
+            "Полная резервная копия создана",
+            (
+                f"Файл: {destination}\n"
+                f"Размер: {format_bytes_human(result.get('size', 0))}\n"
+                f"Серверов: {result.get('servers', 0)} · доступов: {result.get('secrets', 0)} · "
+                f"SSH-ключей: {result.get('ssh_keys', 0)} · локальных бэкапов: {result.get('backup_files', 0)}\n"
+                f"SHA-256: {result.get('sha256', '—')}\n\n"
+                "Пароль в приложении не сохраняется. Для восстановления на другом ПК скопируйте файл, "
+                "запустите чистую версию приложения и выберите «Восстановить из полной копии»."
+            ),
+            tone="success", icon_name="check-circle",
+        )
+
+    def _restore_full_backup(self) -> None:
+        servers = int(self.core.db.scalar("SELECT COUNT(*) FROM servers", default=0) or 0)
+        if servers:
+            self.error(
+                "Восстановление недоступно",
+                f"В текущем профиле сохранено серверов: {servers}. Полная копия восстанавливается "
+                "только в профиль без серверов. Для переноса на другой ПК используйте чистый профиль; "
+                "если текущий ПК больше не нужен, удалите серверы из списка (или отвяжите их) "
+                "и повторите восстановление.",
+            )
+            return
+        if self.core.secrets.has_master_password:
+            self.error(
+                "Сначала снимите мастер-пароль",
+                "В текущем профиле включён мастер-пароль. Снимите его в разделе «Профиль и безопасность», "
+                "после чего повторите восстановление. Мастер-пароль из старого профиля не переносится.",
+            )
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Восстановить профиль из полной копии", str(Path.home()),
+            f"Полная резервная копия WPP (*{BACKUP_EXTENSION});;Все файлы (*)",
+        )
+        if not path:
+            return
+        source = Path(path)
+        if not self.confirm(
+            "Восстановить профиль из полной копии?",
+            f"Файл «{source.name}» заменит настройки, журнал и данные текущего профиля. "
+            "Будут восстановлены серверы, доступы и SSH-ключи из копии. Текущие настройки, "
+            "журнал и локальные сведения профиля будут потеряны.",
+            confirm_text="Восстановить", tone="danger", icon_name="alert",
+            require_text="ВОССТАНОВИТЬ",
+            details=(
+                "Доступы будут заново зашифрованы средствами этого ПК. Если в исходном профиле "
+                "был мастер-пароль, он не переносится — после восстановления его нужно задать заново. "
+                "Файл должен быть создан в WPP Desktop Manager; пароль от него потребуется на следующем шаге."
+            ),
+        ):
+            return
+        password = self._ask_backup_password(restore=True)
+        if not password:
+            return
+        dialog = OperationDialog(
+            self, title="Восстановление профиля", icon_name="download", tone="blue",
+            description=(
+                f"Файл: {source.name}. Профиль будет заменён данными из полной копии. "
+                "После завершения рекомендуется перезапустить приложение. Мастер-пароль исходного "
+                "профиля не переносится; доступы заново шифруются средствами этого ПК."
+            ),
+            fn=lambda progress: self.core.restore_full_backup(source, password, progress=progress),
+            success_text="Профиль восстановлен",
+        )
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
+        password = ""
+        result = dialog.result
+        if not result:
+            return
+        for topic in ("servers", "logs", "backups", "updates", "dashboard"):
+            self.ctx.data_changed.emit(topic)
+        note = (
+            f"Профиль восстановлен из «{source.name}».\n\n"
+            f"Серверов: {result.get('servers', 0)} · доступов: {result.get('secrets', 0)} · "
+            f"SSH-ключей: {result.get('ssh_keys', 0)} · локальных бэкапов: {result.get('backup_files', 0)}\n\n"
+            "Перезапустите приложение, чтобы применить все настройки профиля. Доступы заново "
+            "зашифрованы средствами этого ПК. Мастер-пароль старого профиля не переносился — "
+            "при необходимости задайте новый в разделе «Профиль и безопасность»."
+        )
+        warnings = result.get("warnings") or []
+        if warnings:
+            note += "\n\nПредупреждения: " + "; ".join(str(item) for item in warnings)
+        self.message(
+            "Профиль восстановлен", note, tone="success", icon_name="check-circle",
+        )
+        # «settings» отправляем последним: MainWindow может перестроить интерфейс
+        # под тему/язык из восстановленного профиля уже после закрытия диалогов.
+        self.ctx.data_changed.emit("settings")
+        self.toast("Профиль восстановлен. Перезапустите приложение", "success")
 
     def _export_config(self) -> None:
         from datetime import datetime

@@ -50,6 +50,11 @@ from .panel_api import (
     build_remote_script,
     parse_remote_output,
 )
+from .profile_backup import (
+    ProfileBackupError,
+    create_profile_backup,
+    restore_profile_backup,
+)
 from .security import (
     SecretStore,
     ValidationError,
@@ -1640,6 +1645,49 @@ class Core:
         server = self.server(row["server_id"])
         self.log("Резервная копия экспортирована", details=f"{dest.name} ({dest.parent})", server=server)
         return str(dest)
+
+    # ------------------------------------------------------------------
+    # Полная переносимая резервная копия профиля
+    # ------------------------------------------------------------------
+    def create_full_backup(
+        self, destination: str | Path, password: str, progress: Progress = None
+    ) -> dict:
+        """Создаёт один защищённый паролем файл со всем профилем приложения."""
+        try:
+            return create_profile_backup(self, destination, password, progress=progress)
+        except ProfileBackupError as exc:
+            raise OperationError(exc.message, code=exc.code) from exc
+        except OSError as exc:
+            raise OperationError(
+                "Не удалось сохранить полную резервную копию: недостаточно прав или места на диске.",
+                code="backup_failed",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - граница пользовательской операции
+            raise OperationError(
+                "Не удалось создать полную резервную копию: "
+                + (redact(str(exc)) or exc.__class__.__name__),
+                code="backup_failed",
+            ) from exc
+
+    def restore_full_backup(
+        self, source: str | Path, password: str, progress: Progress = None
+    ) -> dict:
+        """Восстанавливает полный профиль в профиль без серверов."""
+        try:
+            return restore_profile_backup(self, source, password, progress=progress)
+        except ProfileBackupError as exc:
+            raise OperationError(exc.message, code=exc.code) from exc
+        except OSError as exc:
+            raise OperationError(
+                "Не удалось восстановить профиль: недостаточно прав или места на диске.",
+                code="restore_failed",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - граница пользовательской операции
+            raise OperationError(
+                "Не удалось восстановить профиль: "
+                + (redact(str(exc)) or exc.__class__.__name__),
+                code="restore_failed",
+            ) from exc
 
     # ------------------------------------------------------------------
     # Установка / обновление / откат / удаление

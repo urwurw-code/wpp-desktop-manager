@@ -24,6 +24,25 @@ from wpp_desktop.theme import palette
 from wpp_desktop.wizard_connect import ConnectWizard
 
 
+class ImmediateOperationDialog:
+    """Синхронный двойник OperationDialog для проверки UI-обвязки без потока."""
+
+    def __init__(self, parent, *, fn, on_success=None, **kwargs):
+        self.fn = fn
+        self.on_success = on_success
+        self.result = None
+        self.error_code = ""
+
+    def exec(self):
+        try:
+            self.result = self.fn(lambda *_: None)
+        except Exception as exc:  # noqa: BLE001 - тестовая заглушка
+            self.error_code = getattr(exc, "code", "error")
+        if self.on_success:
+            self.on_success(self.result)
+        return 1
+
+
 def _ok_checks() -> list[dict]:
     return [dict(item) for item in connection_checks(probe_output())]
 
@@ -925,3 +944,141 @@ def test_settings_master_password_dialog_and_ai_save(window, ctx, qapp):
     settle(qapp, rounds=4)
     assert palette()["name"] == "dark"
     assert window.current_page_name == "settings"
+
+
+def test_backup_password_dialog_validation(qapp):
+    from PySide6.QtWidgets import QDialog
+    from wpp_desktop.pages.settings import BackupPasswordDialog
+
+    create = BackupPasswordDialog(None, restore=False)
+    assert create.confirm_edit is not None
+    create.password_edit.setText("short")
+    create.confirm_edit.setText("short")
+    create._save()
+    assert create.result() != QDialog.DialogCode.Accepted
+    assert "не менее 8" in create.error_label.text()
+
+    create.password_edit.setText("long-enough-pass")
+    create.confirm_edit.setText("different-pass")
+    create._save()
+    assert create.result() != QDialog.DialogCode.Accepted
+    assert "не совпадают" in create.error_label.text()
+
+    create.confirm_edit.setText("long-enough-pass")
+    create._save()
+    assert create.result() == QDialog.DialogCode.Accepted
+    assert create.password() == "long-enough-pass"
+    create.close()
+
+    restore = BackupPasswordDialog(None, restore=True)
+    assert restore.confirm_edit is None
+    restore.password_edit.setText("restore-pass-123")
+    restore._save()
+    assert restore.result() == QDialog.DialogCode.Accepted
+    assert restore.password() == "restore-pass-123"
+    restore.close()
+
+
+def test_settings_full_backup_create_wiring(window, ctx, qapp, monkeypatch, tmp_path):
+    import wpp_desktop.pages.settings as settings_module
+    from PySide6.QtWidgets import QFileDialog
+
+    core = ctx.core
+    connect_fixture_server(core)
+    core.secrets.set("ai_api_key", "app", "sk-ui-create-secret")
+    window.navigate("settings", {})
+    settle(qapp, rounds=2)
+    page = window.pages["settings"]
+    assert page.create_full_backup_button.isEnabled()
+    assert page.restore_full_backup_button.isEnabled()
+    assert "резервную копию" in page.create_full_backup_button.text()
+    assert "Восстановить" in page.restore_full_backup_button.text()
+
+    destination_without_extension = tmp_path / "ui-full-backup"
+    password_calls = []
+    messages = []
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName",
+        lambda *args, **kwargs: (str(destination_without_extension), "Полная резервная копия"),
+    )
+    monkeypatch.setattr(
+        page, "_ask_backup_password",
+        lambda *, restore: password_calls.append(restore) or "backup-pass-1234",
+    )
+    monkeypatch.setattr(
+        page, "message",
+        lambda *args, **kwargs: messages.append((args, kwargs)) or 0,
+    )
+    monkeypatch.setattr(settings_module, "OperationDialog", ImmediateOperationDialog)
+
+    page._create_full_backup()
+    destination = tmp_path / "ui-full-backup.wppbackup"
+    assert destination.is_file()
+    assert password_calls == [False]
+    assert messages and messages[-1][0][0] == "Полная резервная копия создана"
+    assert "Серверов: 1" in messages[-1][0][1]
+    assert "backup-pass-1234" not in destination.read_bytes().decode("latin-1", errors="ignore")
+    assert any(
+        "Создана полная резервная копия профиля" in row["action"]
+        for row in core.db.logs(100)
+    )
+
+
+def test_settings_full_backup_restore_wiring(window, ctx, qapp, monkeypatch, tmp_path):
+    import wpp_desktop.pages.settings as settings_module
+    from PySide6.QtWidgets import QFileDialog
+    from wpp_desktop.context import AppContext
+
+    source_core = ctx.core
+    sid = connect_fixture_server(source_core)
+    source_core.secrets.set("ai_api_key", "app", "sk-ui-restore-secret")
+    source_core.db.set_setting("profile_name", "UI-перенос")
+    destination = tmp_path / "ui-restore.wppbackup"
+    source_core.create_full_backup(destination, "backup-pass-1234")
+
+    target_ctx = AppContext(tmp_path / "target-ui-profile")
+    page = settings_module.SettingsPage(target_ctx)
+    messages = []
+    confirm_calls = []
+    password_calls = []
+    events = []
+    target_ctx.data_changed.connect(lambda topic: events.append(topic))
+    try:
+        monkeypatch.setattr(
+            QFileDialog, "getOpenFileName",
+            lambda *args, **kwargs: (str(destination), "Полная резервная копия"),
+        )
+        monkeypatch.setattr(
+            page, "confirm",
+            lambda *args, **kwargs: confirm_calls.append((args, kwargs)) or True,
+        )
+        monkeypatch.setattr(
+            page, "_ask_backup_password",
+            lambda *, restore: password_calls.append(restore) or "backup-pass-1234",
+        )
+        monkeypatch.setattr(
+            page, "message",
+            lambda *args, **kwargs: messages.append((args, kwargs)) or 0,
+        )
+        monkeypatch.setattr(settings_module, "OperationDialog", ImmediateOperationDialog)
+
+        page._restore_full_backup()
+        assert target_ctx.core.server(sid) is not None
+        assert target_ctx.core.setting("profile_name") == "UI-перенос"
+        assert target_ctx.core.secrets.get("ai_api_key", "app") == "sk-ui-restore-secret"
+        assert password_calls == [True]
+        assert confirm_calls and confirm_calls[0][1]["require_text"] == "ВОССТАНОВИТЬ"
+        assert messages and messages[-1][0][0] == "Профиль восстановлен"
+        body = messages[-1][0][1]
+        assert "Перезапустите приложение" in body
+        assert "Мастер-пароль" in body
+        assert events == ["servers", "logs", "backups", "updates", "dashboard", "settings"]
+
+        errors = []
+        monkeypatch.setattr(page, "error", lambda title, message: errors.append((title, message)))
+        page._restore_full_backup()
+        assert errors and errors[-1][0] == "Восстановление недоступно"
+        assert "серверов" in errors[-1][1]
+    finally:
+        page.close()
+        target_ctx.close()
