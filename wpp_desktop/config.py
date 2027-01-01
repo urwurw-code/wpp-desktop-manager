@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "WPP Desktop Manager"
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.5.2"
 APP_ORG = "WPP Desktop"
 
 REPO_OWNER = "POLESNIESOVETI12"
@@ -234,27 +234,47 @@ def _migrate_system_profile(portable: Path) -> None:
         pass
 
 
+class ProfileDirectoryError(OSError):
+    """Папка рядом с exe недоступна для записи, а переносить профиль нельзя."""
+
+
+def _portable_writable(portable: Path) -> bool:
+    probe = portable / ".wpp-write-test"
+    try:
+        probe.write_text("ok", encoding="ascii")
+        probe.unlink()
+        return True
+    except OSError:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+        return False
+
+
 def app_data_dir() -> Path:
     """Каталог данных.
 
-    Портативная Windows-сборка хранит базу, бэкапы и журналы рядом с exe.
-    Если папка доступна только для чтения, используется системный профиль.
-    WPP_DESKTOP_DATA по-прежнему переопределяет каталог (например, для smoke).
+    Windows-сборка полностью портативна: база, бэкапы, журналы, ключи и
+    временные файлы находятся рядом с exe. Резервный перенос в AppData
+    намеренно убран. WPP_DESKTOP_DATA по-прежнему явно переопределяет
+    каталог (например, для smoke-проверки).
     """
     override = os.environ.get("WPP_DESKTOP_DATA")
     if override:
         return Path(override).expanduser()
     if getattr(sys, "frozen", False) and sys.platform.startswith("win"):
         portable = Path(sys.executable).resolve().parent
-        probe = portable / ".wpp-write-test"
-        try:
-            probe.write_text("ok", encoding="ascii")
-            probe.unlink()
-        except OSError:
-            pass
-        else:
-            _migrate_system_profile(portable)
-            return portable
+        if not _portable_writable(portable):
+            raise ProfileDirectoryError(
+                f"Не удалось сохранить файлы рядом с exe: папка «{portable}» недоступна для записи.\n\n"
+                "WPP Desktop Manager хранит профиль, резервные копии и временные файлы только рядом "
+                "с exe. Переместите exe в папку, где у вас есть права на запись (например, на рабочий "
+                "стол или отдельный диск), и запустите снова. Запуск из Program Files или другой "
+                "папки только для чтения не поддерживается."
+            )
+        _migrate_system_profile(portable)
+        return portable
     return _system_data_dir()
 
 

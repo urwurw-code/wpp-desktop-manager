@@ -41,6 +41,10 @@ Progress = Callable[[Any], None] | None
 BACKUP_EXTENSION = ".wppbackup"
 BACKUP_FORMAT = "wpp-desktop-full-backup"
 BACKUP_VERSION = 1
+# Служебные каталоги профиля, которые попадают в копию или используются для
+# сборки. Сохранять .wppbackup внутрь них нельзя.
+WORK_DIR_NAME = ".tmp"
+BACKUP_PROTECTED_DIRS = ("backups", "ssh_keys", WORK_DIR_NAME)
 
 _MAGIC = b"WPP-DESKTOP-FULL-BACKUP\x01"
 _AAD = b"wpp-desktop-full-backup-v1"
@@ -199,6 +203,13 @@ def _unique_path(path: Path) -> Path:
         candidate = path.with_name(f"{path.stem}-restored-{counter}{path.suffix}")
         counter += 1
     return candidate
+
+
+def _working_directory(data_dir: Path, prefix: str) -> tempfile.TemporaryDirectory:
+    """Временный каталог внутри профиля, а не в системном %TEMP%."""
+    root = data_dir / WORK_DIR_NAME
+    root.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=str(root))
 
 
 def _place_file(source: Path, desired: Path) -> Path:
@@ -592,9 +603,10 @@ def create_profile_backup(
     data_dir = Path(core.data_dir).expanduser().resolve()
     destination = Path(destination).expanduser()
     destination = destination.resolve(strict=False)
-    if _is_within(destination, data_dir):
+    if any(_is_within(destination, data_dir / name) for name in BACKUP_PROTECTED_DIRS):
         raise ProfileBackupError(
-            "Сохраните файл полной копии вне папки профиля приложения — иначе он попадёт внутрь себя.",
+            "Файл полной копии нельзя сохранять в служебные папки backups, ssh_keys или .tmp — "
+            "он попадёт внутрь себя. Выберите корневую папку профиля (рядом с exe) или другое место.",
             code="validation",
         )
     if destination.exists() and destination.is_dir():
@@ -608,7 +620,7 @@ def create_profile_backup(
 
     created_at = utc_now()
     source_had_master = bool(core.secrets.has_master_password)
-    with tempfile.TemporaryDirectory(prefix="wpp-full-backup-") as temporary_name:
+    with _working_directory(data_dir, "full-backup-") as temporary_name:
         temporary = Path(temporary_name)
         snapshot = temporary / "profile.sqlite"
 
@@ -1343,7 +1355,7 @@ def restore_profile_backup(
     created_files: list[Path] = []
     committed = False
     warnings: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="wpp-restore-") as temporary_name:
+    with _working_directory(data_dir, "restore-") as temporary_name:
         temporary = Path(temporary_name)
         decrypted = temporary / "payload.zip"
         _emit(progress, "Расшифровка резервной копии…")

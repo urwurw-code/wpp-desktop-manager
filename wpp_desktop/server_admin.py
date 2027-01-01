@@ -498,7 +498,10 @@ class ServerAdminDialog(QDialog):
             self._status_color(self.files_status, "Выберите файл для скачивания")
             return
         path = posixpath.join(self._current_dir, str(data.get("name", "")))
-        target, _ = QFileDialog.getSaveFileName(self, "Скачать файл с VPS", Path.home() / str(data.get("name", "file")))
+        target, _ = QFileDialog.getSaveFileName(
+            self, "Скачать файл с VPS",
+            str(self.core.data_dir / str(data.get("name", "file"))),
+        )
         if not target:
             return
         try:

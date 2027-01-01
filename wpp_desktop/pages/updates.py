@@ -579,7 +579,7 @@ class UpdatesPage(BasePage):
         self.on_show()
 
     def _export_backup(self, backup: dict, *, offer: bool = False) -> None:
-        default = str(Path.home() / "Downloads" / Path(backup.get("path", "wpp-backup")).name)
+        default = str(self.core.data_dir / Path(backup.get("path", "wpp-backup")).name)
         path, _ = QFileDialog.getSaveFileName(self, "Экспортировать резервную копию", default, "Архив (*.zip *.tar.gz);;Все файлы (*)")
         if not path:
             return

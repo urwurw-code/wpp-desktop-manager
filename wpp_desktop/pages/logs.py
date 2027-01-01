@@ -263,7 +263,7 @@ class LogsPage(BasePage):
     # ------------------------------------------------------------------
     def _export(self, fmt: str) -> None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        default = str(Path.home() / f"wpp-desktop-logs-{stamp}.{fmt}")
+        default = str(self.core.data_dir / f"wpp-desktop-logs-{stamp}.{fmt}")
         filter_text = "CSV (*.csv)" if fmt == "csv" else "JSON (*.json)"
         path, _ = QFileDialog.getSaveFileName(self, "Экспортировать журнал", default, filter_text)
         if not path:

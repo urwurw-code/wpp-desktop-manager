@@ -416,7 +416,8 @@ class PanelExtrasDialog(QDialog):
     def _download_panel_backup(self) -> None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         target, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить резервную копию WPP", f"wpp-settings-{stamp}.zip", "ZIP-архив (*.zip)",
+            self, "Сохранить резервную копию WPP",
+            str(self.core.data_dir / f"wpp-settings-{stamp}.zip"), "ZIP-архив (*.zip)",
         )
         if not target:
             return
@@ -441,7 +442,7 @@ class PanelExtrasDialog(QDialog):
         if self.readonly:
             return
         source, _ = QFileDialog.getOpenFileName(
-            self, "Выберите ZIP-архив WPP", "", "ZIP-архив (*.zip)",
+            self, "Выберите ZIP-архив WPP", str(self.core.data_dir), "ZIP-архив (*.zip)",
         )
         if not source:
             return

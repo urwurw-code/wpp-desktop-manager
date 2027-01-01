@@ -17,7 +17,7 @@ from ..config import APP_NAME, REPO_URL
 from ..dialogs import MessageDialog, OperationDialog, _field_label, _form
 from ..i18n import set_language
 from ..icons import icon
-from ..profile_backup import BACKUP_EXTENSION
+from ..profile_backup import BACKUP_EXTENSION, BACKUP_PROTECTED_DIRS
 from ..security import SecretStoreError, ValidationError
 from ..theme import palette
 from ..widgets import Badge, Banner, Card, IconTile, PageHeader, button, format_bytes_human, label
@@ -620,7 +620,8 @@ class SettingsPage(BasePage):
             full.body.addWidget(label(
                 "Один файл .wppbackup со всем профилем: серверы, пароли и токены, SSH-ключи, "
                 "настройки, импортированная инвентаризация, журнал и локальные резервные копии. "
-                "Файл зашифрован отдельным паролем (PBKDF2 + ChaCha20-Poly1305).",
+                "Файл зашифрован отдельным паролем (PBKDF2 + ChaCha20-Poly1305) и по умолчанию "
+                "предлагается сохранить рядом с exe.",
                 "muted", wrap=True,
             ))
             frow = QHBoxLayout()
@@ -696,17 +697,21 @@ class SettingsPage(BasePage):
 
     def _full_backup_default_path(self) -> str:
         from datetime import datetime
-        base = Path.home() / "Documents"
-        if not base.is_dir():
-            base = Path.home()
-        return str(base / f"wpp-desktop-full-backup-{datetime.now().strftime('%Y%m%d-%H%M')}{BACKUP_EXTENSION}")
+        return str(
+            self.core.data_dir
+            / f"wpp-desktop-full-backup-{datetime.now().strftime('%Y%m%d-%H%M')}{BACKUP_EXTENSION}"
+        )
 
-    def _is_inside_profile(self, path: Path) -> bool:
-        try:
-            path.expanduser().resolve().relative_to(self.core.data_dir.expanduser().resolve())
-            return True
-        except (ValueError, OSError):
-            return False
+    def _is_inside_protected_dir(self, path: Path) -> bool:
+        for name in BACKUP_PROTECTED_DIRS:
+            try:
+                path.expanduser().resolve().relative_to(
+                    (self.core.data_dir / name).expanduser().resolve()
+                )
+                return True
+            except (ValueError, OSError):
+                continue
+        return False
 
     def _ask_backup_password(self, *, restore: bool) -> str:
         dialog = BackupPasswordDialog(self, restore=restore)
@@ -737,11 +742,11 @@ class SettingsPage(BasePage):
                 ):
                     return
             destination = with_extension
-        if self._is_inside_profile(destination):
+        if self._is_inside_protected_dir(destination):
             self.error(
                 "Выберите другое место",
-                f"Файл полной копии нельзя сохранять внутри папки профиля приложения "
-                f"({self.core.data_dir}). Иначе копия попадёт сама в себя. Выберите папку вне профиля.",
+                "Файл полной копии нельзя сохранять в служебные папки backups, ssh_keys или .tmp: "
+                "он попадёт в саму копию. Выберите корневую папку профиля (рядом с exe) или другое место.",
             )
             return
         password = self._ask_backup_password(restore=False)
@@ -802,7 +807,7 @@ class SettingsPage(BasePage):
             )
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Восстановить профиль из полной копии", str(Path.home()),
+            self, "Восстановить профиль из полной копии", str(self.core.data_dir),
             f"Полная резервная копия WPP (*{BACKUP_EXTENSION});;Все файлы (*)",
         )
         if not path:
@@ -868,7 +873,9 @@ class SettingsPage(BasePage):
 
     def _export_config(self) -> None:
         from datetime import datetime
-        default = str(Path.home() / f"wpp-desktop-config-{datetime.now().strftime('%Y%m%d')}.json")
+        default = str(
+            self.core.data_dir / f"wpp-desktop-config-{datetime.now().strftime('%Y%m%d')}.json"
+        )
         path, _ = QFileDialog.getSaveFileName(self, "Экспортировать конфигурацию", default, "JSON (*.json)")
         if not path:
             return
@@ -885,7 +892,9 @@ class SettingsPage(BasePage):
         )
 
     def _import_config(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Импортировать конфигурацию", str(Path.home()), "JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Импортировать конфигурацию", str(self.core.data_dir), "JSON (*.json)"
+        )
         if not path:
             return
         try:

@@ -980,6 +980,7 @@ def test_backup_password_dialog_validation(qapp):
 
 
 def test_settings_full_backup_create_wiring(window, ctx, qapp, monkeypatch, tmp_path):
+    from pathlib import Path
     import wpp_desktop.pages.settings as settings_module
     from PySide6.QtWidgets import QFileDialog
 
@@ -993,6 +994,10 @@ def test_settings_full_backup_create_wiring(window, ctx, qapp, monkeypatch, tmp_
     assert page.restore_full_backup_button.isEnabled()
     assert "резервную копию" in page.create_full_backup_button.text()
     assert "Восстановить" in page.restore_full_backup_button.text()
+    default_backup = Path(page._full_backup_default_path())
+    assert default_backup.parent.resolve() == core.data_dir.resolve()
+    assert default_backup.name.startswith("wpp-desktop-full-backup-")
+    assert default_backup.suffix == ".wppbackup"
 
     destination_without_extension = tmp_path / "ui-full-backup"
     password_calls = []

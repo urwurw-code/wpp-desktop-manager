@@ -197,6 +197,31 @@ def test_frozen_windows_build_keeps_profile_next_to_exe(tmp_path, monkeypatch):
     assert (exe_dir / "wpp-desktop.db").read_bytes() == b"current-profile"
 
 
+def test_frozen_windows_requires_writable_exe_directory_and_has_no_appdata_fallback(tmp_path, monkeypatch):
+    import wpp_desktop.config as config
+
+    exe_dir = tmp_path / "read-only-portable"
+    exe_dir.mkdir()
+    exe = exe_dir / "WPP Desktop Manager.exe"
+    exe.write_bytes(b"stub")
+    legacy = tmp_path / "AppData" / "WPP Desktop Manager"
+    legacy.mkdir(parents=True)
+    (legacy / "wpp-desktop.db").write_bytes(b"legacy-profile")
+    monkeypatch.setattr(config.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(config.sys, "executable", str(exe))
+    monkeypatch.setattr(config.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "AppData"))
+    monkeypatch.delenv("WPP_DESKTOP_DATA", raising=False)
+    monkeypatch.setattr(config, "_portable_writable", lambda path: False)
+
+    with pytest.raises(config.ProfileDirectoryError) as info:
+        config.app_data_dir()
+    message = str(info.value)
+    assert str(exe_dir) in message and "exe" in message and "записи" in message
+    assert not (exe_dir / "wpp-desktop.db").exists()
+    assert (legacy / "wpp-desktop.db").read_bytes() == b"legacy-profile"
+
+
 def test_legacy_demo_rows_are_purged_on_startup(tmp_path):
     core = Core(tmp_path / "legacy-profile")
     demo_id = core.create_server(name="Демо", host="203.0.113.77", password="x")
@@ -593,9 +618,9 @@ def test_full_backup_rejects_bad_password_damage_and_nonempty_target(tmp_path):
             source.create_full_backup(destination, "short")
         assert info.value.code == "validation" and not destination.exists()
         with pytest.raises(OperationError) as info:
-            source.create_full_backup(source.data_dir / "inside.wppbackup", "backup-pass-1234")
+            source.create_full_backup(source.data_dir / "backups" / "inside.wppbackup", "backup-pass-1234")
         assert info.value.code == "validation"
-        assert not (source.data_dir / "inside.wppbackup").exists()
+        assert not (source.data_dir / "backups" / "inside.wppbackup").exists()
         source.create_full_backup(destination, "backup-pass-1234")
         valid = destination.read_bytes()
 
@@ -647,6 +672,34 @@ def test_full_backup_rejects_bad_password_damage_and_nonempty_target(tmp_path):
         if locked is not None:
             locked.db.close()
         source.db.close()
+
+
+def test_full_backup_can_be_saved_next_to_profile_and_uses_local_temp(tmp_path):
+    source = Core(tmp_path / "profile")
+    target = None
+    try:
+        sid = connect_fixture_server(source)
+        source.secrets.set("ai_api_key", "app", "next-to-exe-secret")
+        destination = source.data_dir / "wpp-full-backup.wppbackup"
+        created = source.create_full_backup(destination, "backup-pass-1234")
+        assert destination.is_file()
+        assert created["path"] == str(destination.resolve())
+        work_dir = source.data_dir / ".tmp"
+        assert work_dir.is_dir() and list(work_dir.iterdir()) == []
+
+        target = Core(tmp_path / "target")
+        target.restore_full_backup(destination, "backup-pass-1234")
+        assert target.server(sid)["host"] == "203.0.113.42"
+        assert target.secrets.get("ai_api_key", "app") == "next-to-exe-secret"
+        target_work_dir = target.data_dir / ".tmp"
+        assert target_work_dir.is_dir() and list(target_work_dir.iterdir()) == []
+    finally:
+        if target is not None:
+            target.db.close()
+        try:
+            source.db.close()
+        except Exception:
+            pass
 
 
 def test_full_backup_transfers_ssh_keys_without_source_master_password(tmp_path):

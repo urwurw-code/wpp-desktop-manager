@@ -479,7 +479,7 @@ class ServersPage(BasePage):
         payload["inventory"] = {server_id: full["inventory"].get(server_id, {})}
         payload["update_history"] = [h for h in full.get("update_history", []) if h.get("server_id") == server_id]
         payload["backups"] = []
-        default = str(Path.home() / f"{safe_filename(server['name'])}-wpp-config.json")
+        default = str(self.core.data_dir / f"{safe_filename(server['name'])}-wpp-config.json")
         path, _ = QFileDialog.getSaveFileName(self, "Экспортировать конфиг сервера", default, "JSON (*.json)")
         if not path:
             return

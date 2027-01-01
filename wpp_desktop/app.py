@@ -6,10 +6,10 @@ import sys
 from pathlib import Path
 
 from PySide6.QtGui import QFont, QIcon
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import APP_NAME, __version__
-from .config import APP_ORG
+from .config import APP_ORG, ProfileDirectoryError
 from .context import AppContext
 from .dialogs import UnlockDialog
 from .main_window import MainWindow
@@ -31,7 +31,11 @@ def run(argv: list[str] | None = None) -> int:
     )
     if icon_path.is_file():
         app.setWindowIcon(QIcon(str(icon_path)))
-    ctx = AppContext()
+    try:
+        ctx = AppContext()
+    except ProfileDirectoryError as exc:
+        QMessageBox.critical(None, APP_NAME, str(exc))
+        return 1
     theme = str(ctx.core.setting("theme", "dark") or "dark")
     set_theme(theme)
     apply_app_palette(app)
@@ -44,7 +48,7 @@ def run(argv: list[str] | None = None) -> int:
                 return 0
         window = MainWindow(ctx)
         window.show()
-        if "--smoke" in argv:
+        if "--smoke" in argv or "--smoke-portable" in argv:
             # Проверка собранного приложения без участия пользователя:
             # проходит по всем экранам в offscreen-режиме и завершает процесс.
             import time
@@ -54,12 +58,17 @@ def run(argv: list[str] | None = None) -> int:
                     app.processEvents()
                     time.sleep(0.02)
             # Проверяем в собранном exe не только импорт cryptography, но и
-            # реальное создание/восстановление полной копии во временном профиле.
-            import tempfile
-            with tempfile.TemporaryDirectory(prefix="wpp-smoke-backup-") as smoke_dir:
-                smoke_backup = Path(smoke_dir) / "profile.wppbackup"
+            # реальное создание/восстановление полной копии в корне профиля.
+            # В режиме --smoke-portable профиль — реальная папка рядом с exe.
+            smoke_backup = ctx.core.data_dir / "wpp-smoke-profile.wppbackup"
+            try:
                 ctx.core.create_full_backup(smoke_backup, "smoke-backup-password")
                 ctx.core.restore_full_backup(smoke_backup, "smoke-backup-password")
+            finally:
+                try:
+                    smoke_backup.unlink()
+                except OSError:
+                    pass
             print("WPP Desktop Manager smoke: OK")
             window.close()
             return 0
