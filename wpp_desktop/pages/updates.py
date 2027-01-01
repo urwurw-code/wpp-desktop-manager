@@ -423,7 +423,7 @@ class UpdatesPage(BasePage):
                 "Сначала резервная копия, затем штатная команда обновления и проверка результата."
             ),
             fn=job, success_text=f"WPP на сервере «{server['name']}» теперь {target}",
-            on_success=lambda result: self.toast.emit(f"Версия WPP изменена: {result.get('from_version') or '—'} → {result.get('to_version')}", "success"),
+            on_success=lambda result: self.toast(f"Версия WPP изменена: {result.get('from_version') or '—'} → {result.get('to_version')}", "success"),
             on_fix=lambda: self._run_update(server_id, target, via_workaround=True, backup_first=False, confirmed=True, specific_kind=kind),
         )
         self._dialogs.append(dialog)

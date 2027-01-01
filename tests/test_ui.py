@@ -430,6 +430,46 @@ def test_panel_page_uses_remote_ids_for_imported_rows(window, ctx, qapp, monkeyp
     assert FakeLinkDialog.captured[-1]["link"] == "https://panel.example.com/wpp-sub/SUB-TOKEN"
 
 
+def test_operation_success_callbacks_toast_without_error(window, ctx, qapp, monkeypatch):
+    import wpp_desktop.pages.base as base_module
+    import wpp_desktop.pages.updates as updates_module
+
+    core = ctx.core
+    sid = connect_fixture_server(core)
+    monkeypatch.setattr(core, "latest_stable", lambda *args, **kwargs: "v3.0.4")
+    toasts = []
+    ctx.toast.connect(lambda message, tone="success": toasts.append((message, tone)))
+
+    class FakeOperationDialog:
+        def __init__(self, parent, *, fn, on_success=None, **kwargs):
+            self.on_success = on_success
+
+        def exec(self):
+            if self.on_success:
+                self.on_success({
+                    "path": "C:\\backups\\wpp-backup-1.tar.gz",
+                    "from_version": "v3.0.3", "to_version": "v3.0.4",
+                })
+            return 1
+
+    window.navigate("servers", {})
+    settle(qapp, rounds=2)
+    servers_page = window.pages["servers"]
+    monkeypatch.setattr(base_module, "OperationDialog", FakeOperationDialog)
+    servers_page.start_backup(sid)
+    assert toasts and toasts[-1][0].startswith("Бэкап создан:")
+    assert toasts[-1][1] == "success"
+
+    window.navigate("updates", {})
+    settle(qapp, rounds=2)
+    updates_page = window.pages["updates"]
+    monkeypatch.setattr(updates_module, "OperationDialog", FakeOperationDialog)
+    toasts.clear()
+    updates_page._run_update(sid, "v3.0.4", backup_first=False, confirmed=True, specific_kind="update")
+    assert toasts and "Версия WPP изменена: v3.0.3 → v3.0.4" in toasts[-1][0]
+    assert toasts[-1][1] == "success"
+
+
 def test_connect_existing_wizard_auto_flow(ctx, qapp, monkeypatch):
     core = ctx.core
     _patch_wizard_network(core, monkeypatch)

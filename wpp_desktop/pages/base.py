@@ -116,7 +116,7 @@ class BasePage(QWidget):
             description=f"Сохранение настроек с «{server['name']}» в локальное хранилище приложения. Архив содержит секреты панели — храните его в защищённом месте.",
             fn=lambda progress: self.core.create_backup(server_id, progress, note=note),
             success_text="Резервная копия создана и сохранена",
-            on_success=lambda result: self.toast.emit(f"Бэкап создан: {result['path'].split(chr(92))[-1].split('/')[-1]}", "success"),
+            on_success=lambda result: self.toast(f"Бэкап создан: {result['path'].split(chr(92))[-1].split('/')[-1]}", "success"),
         )
         self._dialogs.append(dialog)
         try:
